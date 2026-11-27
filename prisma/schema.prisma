@@ -1,0 +1,864 @@
+// ============================================================================
+// Red Sea Riviera & Upper Egypt B2B2C Limousine & Tourist Taxi Platform
+// Complete PostgreSQL + PostGIS Prisma Schema
+// Strict Dual-Currency: USD & EUR Only (Zero EGP exposure)
+// ============================================================================
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [postgis, pgcrypto]
+}
+
+// ============================================================================
+// ENUMS
+// ============================================================================
+
+enum Currency {
+  USD
+  EUR
+}
+
+enum AuthMethod {
+  QR_GUEST_TOKEN
+  EMAIL_OTP
+  WHATSAPP_OTP
+  CONCIERGE_DISPATCH
+  OAUTH
+}
+
+enum UserRole {
+  GUEST
+  DRIVER
+  HOTEL_CONCIERGE
+  HOTEL_FINANCE
+  PLATFORM_ADMIN
+  DISPATCHER
+}
+
+enum HotelStaffRole {
+  CONCIERGE
+  FRONT_DESK
+  SECURITY
+  FINANCE_MANAGER
+  GENERAL_MANAGER
+}
+
+enum TourismCorridor {
+  HURGHADA
+  EL_GOUNA
+  SAHL_HASHEESH
+  MAKADI_BAY
+  SOMA_BAY
+  SAFAGA
+  EL_QUSEIR
+  MARSA_ALAM
+  WADI_EL_GEMAL
+  QENA_DENDERA
+  LUXOR
+  EDFU
+  KOM_OMBO
+  ASWAN
+  ABU_SIMBEL
+}
+
+enum VehicleClass {
+  COMFORT_SEDAN
+  VIP_LUXURY
+  FAMILY_VAN
+  ACCESSIBLE_VAN
+}
+
+enum DriverVerificationStatus {
+  PENDING_DOCS
+  BACKGROUND_CHECK
+  TOURISM_POLICE_CLEARED
+  SUSPENDED
+  REJECTED
+}
+
+enum GeofenceCategory {
+  AIRPORT
+  RESORT_CLUSTER
+  CITY_HUB
+  HERITAGE_SITE
+  DESERT_HIGHWAY_CHECKPOINT
+}
+
+enum RideMode {
+  FIXED_TRANSFER       // Mode A: Uber-style geofenced / airport transfers
+  BIDDING_INTERCITY    // Mode B: inDrive-style intercity fare bidding
+  CHAUFFEUR_CHARTER    // Mode B: 8h / 12h full-day sightseeing charter
+  SHARED_SHUTTLE       // Mode C: Scheduled group resort shuttle
+}
+
+enum RideStatus {
+  PENDING_DEPOSIT        // Standalone advance booking awaiting deposit payment
+  DEPOSIT_PAID           // Deposit received; booking confirmed, awaiting driver assignment
+  DRAFT
+  QUOTED
+  BIDDING_OPEN
+  DRIVER_ASSIGNED
+  DRIVER_EN_ROUTE
+  DRIVER_ARRIVED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED_BY_GUEST
+  CANCELLED_BY_DRIVER
+  CANCELLED_NO_SHOW
+  SOS_ACTIVE
+}
+
+enum PaymentMethod {
+  STRIPE_CARD          // International Card / Apple Pay / Google Pay
+  HOTEL_ROOM_FOLIO     // Post to Room Charge -> Monthly B2B Hotel Invoicing
+  CASH_DRIVER          // Cash in USD or EUR paid to driver -> Wallet commission deduction
+}
+
+enum PaymentStatus {
+  UNPAID
+  AUTHORIZED
+  CAPTURED
+  POSTED_TO_FOLIO
+  SETTLED_CASH
+  REFUNDED
+  FAILED
+}
+
+enum BidStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  WITHDRAWN
+  EXPIRED
+}
+
+enum SpokenLanguage {
+  EN
+  DE
+  RU
+  IT
+  FR
+  AR
+}
+
+enum AddonCategory {
+  CHILD_SAFETY
+  SPORTS_EQUIPMENT
+  VIP_HOSPITALITY
+  ACCESSIBILITY
+  CONNECTIVITY
+}
+
+enum PermitStatus {
+  PENDING_UPLOAD
+  ENCRYPTED_STORED
+  MANIFEST_GENERATED
+  CLEARED_AT_CHECKPOINT
+  PURGED
+}
+
+enum TransactionType {
+  RIDE_CHARGE
+  COMMISSION_PLATFORM
+  COMMISSION_HOTEL
+  DRIVER_PAYOUT
+  DRIVER_WALLET_TOPUP
+  HOTEL_FOLIO_SETTLEMENT
+  REFUND
+}
+
+enum LedgerDirection {
+  CREDIT
+  DEBIT
+}
+
+enum InvoiceStatus {
+  DRAFT
+  ISSUED
+  PARTIALLY_PAID
+  PAID
+  DISPUTED
+  OVERDUE
+}
+
+enum ChatChannelType {
+  GUEST_PLATFORM
+  GUEST_DRIVER
+  DRIVER_PLATFORM
+}
+
+enum SosStatus {
+  TRIGGERED
+  ACKNOWLEDGED_DISPATCH
+  RESCUE_EN_ROUTE
+  RESOLVED
+  FALSE_ALARM
+}
+
+// ============================================================================
+// 1. HOTELS & B2B CONCIERGE STAFF
+// ============================================================================
+
+model Hotel {
+  id                     String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code                   String          @unique @db.VarChar(32)
+  name                   String          @db.VarChar(180)
+  brandGroup             String?         @map("brand_group") @db.VarChar(120)
+  corridor               TourismCorridor
+  starRating             Int             @default(5) @map("star_rating")
+  address                String          @db.Text
+  qrAccessToken          String          @unique @map("qr_access_token") @db.VarChar(128)
+  location               Unsupported("geometry(Point, 4326)")
+  gatePickupPoint        Unsupported("geometry(Point, 4326)")? @map("gate_pickup_point")
+  geofenceZoneId         String?         @map("geofence_zone_id") @db.Uuid
+
+  // B2B Financial Configuration (Strict USD / EUR)
+  billingCurrency        Currency        @default(EUR) @map("billing_currency")
+  commissionRateBps      Int             @default(1200) @map("commission_rate_bps") // e.g., 1200 = 12.00%
+  allowRoomFolioCharge   Boolean         @default(true) @map("allow_room_folio_charge")
+  maxRoomFolioRideCents  Int             @default(150000) @map("max_room_folio_ride_cents") // $1,500 / €1,500 cap
+  pmsWebhookUrl          String?         @map("pms_webhook_url") @db.VarChar(512)
+  pmsApiKeyEncrypted     String?         @map("pms_api_key_encrypted") @db.Text
+  financeContactEmail    String          @map("finance_contact_email") @db.VarChar(255)
+  securityHotline        String          @map("security_hotline") @db.VarChar(40)
+  isActive               Boolean         @default(true) @map("is_active")
+
+  createdAt              DateTime        @default(now()) @map("created_at")
+  updatedAt              DateTime        @updatedAt @map("updated_at")
+
+  geofenceZone           GeofenceZone?   @relation(fields: [geofenceZoneId], references: [id])
+  staff                  HotelStaff[]
+  rides                  Ride[]
+  invoices               HotelInvoice[]
+  shuttleSchedules       ShuttleSchedule[]
+
+  @@index([corridor])
+  @@index([qrAccessToken])
+  @@map("hotels")
+}
+
+model HotelStaff {
+  id           String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  hotelId      String         @map("hotel_id") @db.Uuid
+  userId       String         @unique @map("user_id") @db.Uuid
+  staffRole    HotelStaffRole @map("staff_role")
+  employeeCode String?        @map("employee_code") @db.VarChar(40)
+  canDispatch  Boolean        @default(true) @map("can_dispatch")
+  canViewFolio Boolean        @default(false) @map("can_view_folio")
+  isActive     Boolean        @default(true) @map("is_active")
+  createdAt    DateTime       @default(now()) @map("created_at")
+  updatedAt    DateTime       @updatedAt @map("updated_at")
+
+  hotel        Hotel          @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  user         User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([hotelId, staffRole])
+  @@map("hotel_staff")
+}
+
+// ============================================================================
+// 2. USERS, DRIVERS & VEHICLES
+// ============================================================================
+
+model User {
+  id                  String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  role                UserRole    @default(GUEST)
+  fullName            String      @map("full_name") @db.VarChar(160)
+  email               String?     @unique @db.VarChar(255)
+  whatsappPhone       String?     @map("whatsapp_phone") @db.VarChar(32)
+  guestSessionToken   String?     @unique @map("guest_session_token") @db.VarChar(128)
+  authMethod          AuthMethod  @default(QR_GUEST_TOKEN) @map("auth_method")
+  preferredCurrency   Currency    @default(USD) @map("preferred_currency")
+  preferredLanguage   SpokenLanguage @default(EN) @map("preferred_language")
+
+  // Active hotel room binding from QR scan
+  boundHotelId        String?     @map("bound_hotel_id") @db.Uuid
+  boundRoomNumber     String?     @map("bound_room_number") @db.VarChar(24)
+  stripeCustomerId    String?     @unique @map("stripe_customer_id") @db.VarChar(128)
+  isVerified          Boolean     @default(false) @map("is_verified")
+  lastActiveAt        DateTime?   @map("last_active_at")
+  createdAt           DateTime    @default(now()) @map("created_at")
+  updatedAt           DateTime    @updatedAt @map("updated_at")
+
+  hotelStaffProfile   HotelStaff?
+  driverProfile       Driver?
+  guestRides          Ride[]      @relation("GuestRides")
+  dispatchedRides     Ride[]      @relation("DispatcherRides")
+  transactions        Transaction[]
+  shuttleBookings     ShuttleBooking[]
+
+  @@index([role])
+  @@index([boundHotelId, boundRoomNumber])
+  @@map("users")
+}
+
+model Driver {
+  id                       String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId                   String                   @unique @map("user_id") @db.Uuid
+  nationalIdHash           String                   @unique @map("national_id_hash") @db.VarChar(128)
+  tourismLicenseNumber     String                   @unique @map("tourism_license_number") @db.VarChar(64)
+  licenseExpiresAt         DateTime                 @map("license_expires_at")
+  verificationStatus       DriverVerificationStatus @default(PENDING_DOCS) @map("verification_status")
+  spokenLanguages          SpokenLanguage[]         @map("spoken_languages")
+  homeCorridor             TourismCorridor          @map("home_corridor")
+
+  // Real-time spatial & availability tracking
+  isOnline                 Boolean                  @default(false) @map("is_online")
+  isAvailableForBidding    Boolean                  @default(true) @map("is_available_for_bidding")
+  currentLocation          Unsupported("geometry(Point, 4326)")? @map("current_location")
+  locationUpdatedAt        DateTime?                @map("location_updated_at")
+
+  // Performance & Dual-Currency Digital Wallet (integer minor units)
+  ratingAvg                Decimal                  @default(5.00) @map("rating_avg") @db.Decimal(3, 2)
+  totalTrips               Int                      @default(0) @map("total_trips")
+  walletUsdCents           Int                      @default(0) @map("wallet_usd_cents")
+  walletEurCents           Int                      @default(0) @map("wallet_eur_cents")
+  minRequiredWalletUsdCents Int                     @default(5000) @map("min_required_wallet_usd_cents") // Minimum $50 collateral for cash rides
+  commissionRateBps        Int                      @default(1500) @map("commission_rate_bps") // Total platform+hotel take rate default 15%
+
+  createdAt                DateTime                 @default(now()) @map("created_at")
+  updatedAt                DateTime                 @updatedAt @map("updated_at")
+
+  user                     User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  vehicles                 Vehicle[]
+  assignedRides            Ride[]                   @relation("DriverRides")
+  bids                     RideBid[]
+  walletLedger             WalletLedger[]
+  telemetryLogs            DriverTelemetryLog[]
+  sosIncidents             SosIncident[]
+
+  @@index([isOnline, homeCorridor])
+  @@index([verificationStatus])
+  @@map("drivers")
+}
+
+model Vehicle {
+  id                 String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  driverId           String       @map("driver_id") @db.Uuid
+  vehicleClass       VehicleClass @map("vehicle_class")
+  make               String       @db.VarChar(64)
+  model              String       @db.VarChar(64)
+  year               Int
+  color              String       @db.VarChar(40)
+  plateNumber        String       @unique @map("plate_number") @db.VarChar(32)
+  tourismPlateCode   String?      @map("tourism_plate_code") @db.VarChar(32)
+  passengerCapacity  Int          @default(4) @map("passenger_capacity")
+  luggageCapacity    Int          @default(3) @map("luggage_capacity")
+  hasWheelchairRamp  Boolean      @default(false) @map("has_wheelchair_ramp")
+  hasDivingRack      Boolean      @default(false) @map("has_diving_rack")
+  photoUrls          String[]     @map("photo_urls")
+  insuranceExpiresAt DateTime     @map("insurance_expires_at")
+  isActive           Boolean      @default(true) @map("is_active")
+  createdAt          DateTime     @default(now()) @map("created_at")
+  updatedAt          DateTime     @updatedAt @map("updated_at")
+
+  driver             Driver       @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  rides              Ride[]
+  bids               RideBid[]
+  shuttleSchedules   ShuttleSchedule[]
+
+  @@index([driverId, isActive])
+  @@index([vehicleClass])
+  @@map("vehicles")
+}
+
+// ============================================================================
+// 3. GEOFENCING & HYBRID PRICING MATRIX
+// ============================================================================
+
+model GeofenceZone {
+  id                String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code              String           @unique @db.VarChar(32) // e.g., HRG_APT, EL_GOUNA, LXR_EAST
+  name              String           @db.VarChar(140)
+  corridor          TourismCorridor
+  category          GeofenceCategory
+  iataCode          String?          @map("iata_code") @db.VarChar(8) // HRG, RMF, LXR, ASW
+  boundary          Unsupported("geometry(MultiPolygon, 4326)")
+  centroid          Unsupported("geometry(Point, 4326)")
+  priority          Int              @default(100) // Higher priority wins for nested polygons (airport inside city)
+  requiresPermit    Boolean          @default(false) @map("requires_permit")
+  isActive          Boolean          @default(true) @map("is_active")
+  createdAt         DateTime         @default(now()) @map("created_at")
+  updatedAt         DateTime         @updatedAt @map("updated_at")
+
+  hotels            Hotel[]
+  originMatrices    ZonePricingMatrix[] @relation("OriginZone")
+  destMatrices      ZonePricingMatrix[] @relation("DestinationZone")
+  pickupRides       Ride[]              @relation("PickupZone")
+  dropoffRides      Ride[]              @relation("DropoffZone")
+
+  @@index([corridor, category])
+  @@map("geofence_zones")
+}
+
+model ZonePricingMatrix {
+  id                   String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  originZoneId         String       @map("origin_zone_id") @db.Uuid
+  destinationZoneId    String       @map("destination_zone_id") @db.Uuid
+  vehicleClass         VehicleClass @map("vehicle_class")
+
+  // Explicit dual-currency fixed rates (minor units / cents) - Mode A
+  fixedPriceUsdCents   Int          @map("fixed_price_usd_cents")
+  fixedPriceEurCents   Int          @map("fixed_price_eur_cents")
+
+  // Distance & Bidding bounds for Mode B fallback / recommended range
+  estimatedDistanceKm  Decimal      @map("estimated_distance_km") @db.Decimal(8, 2)
+  estimatedDurationMin Int          @map("estimated_duration_min")
+  minBidUsdCents       Int?         @map("min_bid_usd_cents")
+  maxBidUsdCents       Int?         @map("max_bid_usd_cents")
+  minBidEurCents       Int?         @map("min_bid_eur_cents")
+  maxBidEurCents       Int?         @map("max_bid_eur_cents")
+
+  isBidirectional      Boolean      @default(true) @map("is_bidirectional")
+  requiresPermit       Boolean      @default(false) @map("requires_permit")
+  isActive             Boolean      @default(true) @map("is_active")
+  createdAt            DateTime     @default(now()) @map("created_at")
+  updatedAt            DateTime     @updatedAt @map("updated_at")
+
+  originZone           GeofenceZone @relation("OriginZone", fields: [originZoneId], references: [id], onDelete: Cascade)
+  destinationZone      GeofenceZone @relation("DestinationZone", fields: [destinationZoneId], references: [id], onDelete: Cascade)
+
+  @@unique([originZoneId, destinationZoneId, vehicleClass])
+  @@index([originZoneId, destinationZoneId])
+  @@map("zone_pricing_matrix")
+}
+
+// ============================================================================
+// 4. RIDES, REAL-TIME BIDDING, ADDONS & TOURISM CHECKPOINT PERMITS
+// ============================================================================
+
+model Ride {
+  id                       String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingRef               String         @unique @map("booking_ref") @db.VarChar(24) // e.g., RS-2026-98412
+  mode                     RideMode
+  status                   RideStatus     @default(QUOTED)
+  currency                 Currency       // Guest-selected USD or EUR locked for this ride
+
+  // Actors
+  guestId                  String         @map("guest_id") @db.Uuid
+  dispatchedByUserId       String?        @map("dispatched_by_user_id") @db.Uuid
+  hotelId                  String?        @map("hotel_id") @db.Uuid
+  roomNumber               String?        @map("room_number") @db.VarChar(24)
+  driverId                 String?        @map("driver_id") @db.Uuid
+  vehicleId                String?        @map("vehicle_id") @db.Uuid
+  vehicleClass             VehicleClass   @map("vehicle_class")
+
+  // Spatial Pickup & Dropoff
+  pickupAddress            String         @map("pickup_address") @db.VarChar(300)
+  pickupPoint              Unsupported("geometry(Point, 4326)") @map("pickup_point")
+  pickupZoneId             String?        @map("pickup_zone_id") @db.Uuid
+  dropoffAddress           String         @map("dropoff_address") @db.VarChar(300)
+  dropoffPoint             Unsupported("geometry(Point, 4326)") @map("dropoff_point")
+  dropoffZoneId            String?        @map("dropoff_zone_id") @db.Uuid
+  estimatedDistanceKm      Decimal        @map("estimated_distance_km") @db.Decimal(8, 2)
+  estimatedDurationMin     Int            @map("estimated_duration_min")
+
+  // Airport & Sightseeing Charter Metadata
+  flightNumber             String?        @map("flight_number") @db.VarChar(16)
+  flightScheduledArrival   DateTime?      @map("flight_scheduled_arrival")
+  flightAdjustedArrival    DateTime?      @map("flight_adjusted_arrival")
+  meetAndGreetSign         String?        @map("meet_and_greet_sign") @db.VarChar(120)
+  charterHours             Int?           @map("charter_hours") // 8 or 12 hours for sightseeing
+  scheduledPickupAt        DateTime?      @map("scheduled_pickup_at")
+
+  // Pricing & Bidding Breakdown (integer minor units in `currency`)
+  baseFareCents            Int            @map("base_fare_cents")
+  addonsTotalCents         Int            @default(0) @map("addons_total_cents")
+  proposedFareCents        Int?           @map("proposed_fare_cents") // Guest offer in Mode B
+  recommendedMinCents      Int?           @map("recommended_min_cents")
+  recommendedMaxCents      Int?           @map("recommended_max_cents")
+  agreedFareCents          Int?           @map("agreed_fare_cents") // Final base + accepted bid + addons
+  waitingFeeCents          Int            @default(0) @map("waiting_fee_cents")
+  totalChargedCents        Int?           @map("total_charged_cents")
+
+  // Commission Split Snapshot (immutable once locked)
+  driverNetCents           Int?           @map("driver_net_cents")
+  hotelCommissionCents     Int?           @map("hotel_commission_cents")
+  platformCommissionCents  Int?           @map("platform_commission_cents")
+  fxRateSnapshot           Decimal?       @map("fx_rate_snapshot") @db.Decimal(12, 6)
+
+  // Payment & Compliance
+  paymentMethod            PaymentMethod  @map("payment_method")
+  paymentStatus            PaymentStatus  @default(UNPAID) @map("payment_status")
+  requiresCheckpointPermit Boolean        @default(false) @map("requires_checkpoint_permit")
+  biddingExpiresAt         DateTime?      @map("bidding_expires_at")
+  acceptedBidId            String?        @unique @map("accepted_bid_id") @db.Uuid
+  passengerCount           Int            @default(1) @map("passenger_count")
+  luggageCount             Int            @default(1) @map("luggage_count")
+  notes                    String?        @db.Text
+
+  // Advance Booking & Deposit (Standalone booking from abroad)
+  depositAmountCents       Int?           @map("deposit_amount_cents")
+  depositPaidAt            DateTime?      @map("deposit_paid_at")
+  depositStripeIntentId    String?        @map("deposit_stripe_intent_id") @db.VarChar(128)
+  remainderAmountCents     Int?           @map("remainder_amount_cents")
+  remainderPaidAt          DateTime?      @map("remainder_paid_at")
+  remainderStripeIntentId  String?        @map("remainder_stripe_intent_id") @db.VarChar(128)
+  refundAmountCents        Int?           @map("refund_amount_cents")
+  freeCancelDeadline       DateTime?      @map("free_cancel_deadline") // scheduledPickupAt - 24h
+
+  // Lifecycle Timestamps
+  driverAssignedAt         DateTime?      @map("driver_assigned_at")
+  driverArrivedAt          DateTime?      @map("driver_arrived_at")
+  startedAt                DateTime?      @map("started_at")
+  completedAt              DateTime?      @map("completed_at")
+  cancelledAt              DateTime?      @map("cancelled_at")
+  createdAt                DateTime       @default(now()) @map("created_at")
+  updatedAt                DateTime       @updatedAt @map("updated_at")
+
+  // Relations
+  guest                    User           @relation("GuestRides", fields: [guestId], references: [id])
+  dispatchedBy             User?          @relation("DispatcherRides", fields: [dispatchedByUserId], references: [id])
+  hotel                    Hotel?         @relation(fields: [hotelId], references: [id])
+  driver                   Driver?        @relation("DriverRides", fields: [driverId], references: [id])
+  vehicle                  Vehicle?       @relation(fields: [vehicleId], references: [id])
+  pickupZone               GeofenceZone?  @relation("PickupZone", fields: [pickupZoneId], references: [id])
+  dropoffZone              GeofenceZone?  @relation("DropoffZone", fields: [dropoffZoneId], references: [id])
+  bids                     RideBid[]      @relation("RideBids")
+  selectedAddons           RideSelectedAddon[]
+  checkpointPermits        CheckpointPermit[]
+  transactions             Transaction[]
+  walletLedgerEntries      WalletLedger[]
+  telemetryLogs            DriverTelemetryLog[]
+  sosIncidents             SosIncident[]
+  chatChannels             ChatChannel[]
+
+  @@index([status, mode])
+  @@index([guestId, createdAt])
+  @@index([hotelId, status])
+  @@index([driverId, status])
+  @@map("rides")
+}
+
+model RideBid {
+  id                  String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  rideId              String           @map("ride_id") @db.Uuid
+  driverId            String           @map("driver_id") @db.Uuid
+  vehicleId           String           @map("vehicle_id") @db.Uuid
+  currency            Currency
+  offerAmountCents    Int              @map("offer_amount_cents")
+  etaMinutes          Int              @map("eta_minutes")
+  driverRatingSnap    Decimal          @map("driver_rating_snap") @db.Decimal(3, 2)
+  spokenLanguagesSnap SpokenLanguage[] @map("spoken_languages_snap")
+  vehicleModelSnap    String           @map("vehicle_model_snap") @db.VarChar(128)
+  vehiclePhotosSnap   String[]         @map("vehicle_photos_snap")
+  driverNote          String?          @map("driver_note") @db.VarChar(240)
+  status              BidStatus        @default(PENDING)
+  expiresAt           DateTime         @map("expires_at")
+  createdAt           DateTime         @default(now()) @map("created_at")
+  updatedAt           DateTime         @updatedAt @map("updated_at")
+
+  ride                Ride             @relation("RideBids", fields: [rideId], references: [id], onDelete: Cascade)
+  driver              Driver           @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  vehicle             Vehicle          @relation(fields: [vehicleId], references: [id])
+
+  @@index([rideId, status])
+  @@index([driverId, rideId])
+  @@map("ride_bids")
+}
+
+model RideAddon {
+  id             String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code           String        @unique @db.VarChar(48) // BABY_SEAT, DIVING_GEAR_RACK, MEET_AND_GREET
+  name           String        @db.VarChar(100)
+  description    String        @db.VarChar(255)
+  category       AddonCategory
+  priceUsdCents  Int           @map("price_usd_cents")
+  priceEurCents  Int           @map("price_eur_cents")
+  maxQuantity    Int           @default(3) @map("max_quantity")
+  isActive       Boolean       @default(true) @map("is_active")
+  createdAt      DateTime      @default(now()) @map("created_at")
+  updatedAt      DateTime      @updatedAt @map("updated_at")
+
+  rideSelections RideSelectedAddon[]
+
+  @@map("ride_addons")
+}
+
+model RideSelectedAddon {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  rideId         String    @map("ride_id") @db.Uuid
+  addonId        String    @map("addon_id") @db.Uuid
+  quantity       Int       @default(1)
+  currency       Currency
+  unitPriceCents Int       @map("unit_price_cents")
+  totalCents     Int       @map("total_cents")
+
+  ride           Ride      @relation(fields: [rideId], references: [id], onDelete: Cascade)
+  addon          RideAddon @relation(fields: [addonId], references: [id])
+
+  @@unique([rideId, addonId])
+  @@map("ride_selected_addons")
+}
+
+model CheckpointPermit {
+  id                    String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  rideId                String       @map("ride_id") @db.Uuid
+  highwayCorridor       String       @map("highway_corridor") @db.VarChar(80) // e.g., QENA_SAFAGA, MARSA_ALAM_EDFU, ASWAN_ABU_SIMBEL
+  passengerFullName     String       @map("passenger_full_name") @db.VarChar(160)
+  nationality           String       @db.VarChar(64)
+  passportNumberHash    String       @map("passport_number_hash") @db.VarChar(128) // SHA-256 for manifest lookup
+  encryptedStorageKey   String       @map("encrypted_storage_key") @db.VarChar(512) // S3/GCS AES-256-GCM object key
+  encryptedDataKey      String       @map("encrypted_data_key") @db.Text // KMS-wrapped DEK
+  encryptionIv          String       @map("encryption_iv") @db.VarChar(64)
+  encryptionAuthTag     String       @map("encryption_auth_tag") @db.VarChar(64)
+  manifestReferenceCode String?      @map("manifest_reference_code") @db.VarChar(64)
+  status                PermitStatus @default(ENCRYPTED_STORED)
+  purgeScheduledAt      DateTime     @map("purge_scheduled_at") // ride.completedAt + 24 hours
+  purgedAt              DateTime?    @map("purged_at")
+  createdAt             DateTime     @default(now()) @map("created_at")
+  updatedAt             DateTime     @updatedAt @map("updated_at")
+
+  ride                  Ride         @relation(fields: [rideId], references: [id], onDelete: Cascade)
+
+  @@index([status, purgeScheduledAt])
+  @@index([rideId])
+  @@map("checkpoint_permits")
+}
+
+// ============================================================================
+// 5. FINANCIALS: TRANSACTIONS, DRIVER WALLET LEDGER, FX & HOTEL INVOICING
+// ============================================================================
+
+model Transaction {
+  id                    String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  rideId                String?         @map("ride_id") @db.Uuid
+  userId                String?         @map("user_id") @db.Uuid
+  hotelInvoiceId        String?         @map("hotel_invoice_id") @db.Uuid
+  type                  TransactionType
+  paymentMethod         PaymentMethod?  @map("payment_method")
+  currency              Currency
+  amountCents           Int             @map("amount_cents")
+  fxRateApplied         Decimal?        @map("fx_rate_applied") @db.Decimal(12, 6)
+  externalProviderRef   String?         @unique @map("external_provider_ref") @db.VarChar(128) // Stripe PaymentIntent ID
+  idempotencyKey        String          @unique @map("idempotency_key") @db.VarChar(128)
+  status                PaymentStatus   @default(AUTHORIZED)
+  metadata              Json?
+  createdAt             DateTime        @default(now()) @map("created_at")
+
+  ride                  Ride?           @relation(fields: [rideId], references: [id])
+  user                  User?           @relation(fields: [userId], references: [id])
+  hotelInvoice          HotelInvoice?   @relation(fields: [hotelInvoiceId], references: [id])
+
+  @@index([rideId, type])
+  @@index([hotelInvoiceId])
+  @@map("transactions")
+}
+
+model WalletLedger {
+  id                  String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  driverId            String          @map("driver_id") @db.Uuid
+  rideId              String?         @map("ride_id") @db.Uuid
+  currency            Currency
+  direction           LedgerDirection
+  amountCents         Int             @map("amount_cents")
+  balanceAfterCents   Int             @map("balance_after_cents")
+  reasonCode          String          @map("reason_code") @db.VarChar(64) // CASH_COMMISSION_DEDUCTION, CARD_PAYOUT, TOPUP
+  idempotencyKey      String          @unique @map("idempotency_key") @db.VarChar(128)
+  description         String?         @db.VarChar(255)
+  createdAt           DateTime        @default(now()) @map("created_at")
+
+  driver              Driver          @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  ride                Ride?           @relation(fields: [rideId], references: [id])
+
+  @@index([driverId, currency, createdAt])
+  @@map("wallet_ledger")
+}
+
+model ExchangeRateConfig {
+  id                 String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  baseCurrency       Currency @map("base_currency")
+  quoteCurrency      Currency @map("quote_currency")
+  midMarketRate      Decimal  @map("mid_market_rate") @db.Decimal(12, 6) // e.g., USD -> EUR = 0.920000
+  spreadBufferBps    Int      @default(150) @map("spread_buffer_bps") // e.g., 150 = 1.50% admin spread buffer
+  effectiveRate      Decimal  @map("effective_rate") @db.Decimal(12, 6)
+  providerSource     String   @default("ECB_OPENEXCHANGE") @map("provider_source") @db.VarChar(64)
+  autoSyncEnabled    Boolean  @default(true) @map("auto_sync_enabled")
+  isActive           Boolean  @default(true) @map("is_active")
+  syncedAt           DateTime @default(now()) @map("synced_at")
+  updatedByAdminId   String?  @map("updated_by_admin_id") @db.Uuid
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  @@unique([baseCurrency, quoteCurrency])
+  @@map("exchange_rate_config")
+}
+
+model HotelInvoice {
+  id                    String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  hotelId               String        @map("hotel_id") @db.Uuid
+  invoiceNumber         String        @unique @map("invoice_number") @db.VarChar(48)
+  billingPeriodStart    DateTime      @map("billing_period_start")
+  billingPeriodEnd      DateTime      @map("billing_period_end")
+  currency              Currency
+  grossRoomFolioCents   Int           @map("gross_room_folio_cents")
+  hotelCommissionCents  Int           @map("hotel_commission_cents")
+  netPayableByHotelCents Int          @map("net_payable_by_hotel_cents") // Positive = hotel owes platform; Negative = platform owes hotel
+  status                InvoiceStatus @default(DRAFT)
+  pdfStorageUrl         String?       @map("pdf_storage_url") @db.VarChar(512)
+  dueAt                 DateTime      @map("due_at")
+  paidAt                DateTime?     @map("paid_at")
+  createdAt             DateTime      @default(now()) @map("created_at")
+  updatedAt             DateTime      @updatedAt @map("updated_at")
+
+  hotel                 Hotel         @relation(fields: [hotelId], references: [id])
+  transactions          Transaction[]
+
+  @@index([hotelId, billingPeriodStart])
+  @@map("hotel_invoices")
+}
+
+// ============================================================================
+// 6. MODE C SHUTTLES, OFFLINE DESERT TELEMETRY & SOS RESCUE
+// ============================================================================
+
+model ShuttleSchedule {
+  id                 String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  routeName          String           @map("route_name") @db.VarChar(140)
+  originHotelId      String?          @map("origin_hotel_id") @db.Uuid
+  originCorridor     TourismCorridor  @map("origin_corridor")
+  destinationCorridor TourismCorridor @map("destination_corridor")
+  vehicleId          String           @map("vehicle_id") @db.Uuid
+  departureAt        DateTime         @map("departure_at")
+  totalSeats         Int              @map("total_seats")
+  availableSeats     Int              @map("available_seats")
+  seatPriceUsdCents  Int              @map("seat_price_usd_cents")
+  seatPriceEurCents  Int              @map("seat_price_eur_cents")
+  isActive           Boolean          @default(true) @map("is_active")
+  createdAt          DateTime         @default(now()) @map("created_at")
+
+  originHotel        Hotel?           @relation(fields: [originHotelId], references: [id])
+  vehicle            Vehicle          @relation(fields: [vehicleId], references: [id])
+  bookings           ShuttleBooking[]
+
+  @@index([originCorridor, destinationCorridor, departureAt])
+  @@map("shuttle_schedules")
+}
+
+model ShuttleBooking {
+  id            String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  scheduleId    String          @map("schedule_id") @db.Uuid
+  guestId       String          @map("guest_id") @db.Uuid
+  seatsBooked   Int             @default(1) @map("seats_booked")
+  currency      Currency
+  totalCents    Int             @map("total_cents")
+  paymentMethod PaymentMethod   @map("payment_method")
+  paymentStatus PaymentStatus   @default(AUTHORIZED) @map("payment_status")
+  createdAt     DateTime        @default(now()) @map("created_at")
+
+  schedule      ShuttleSchedule @relation(fields: [scheduleId], references: [id], onDelete: Cascade)
+  guest         User            @relation(fields: [guestId], references: [id])
+
+  @@index([scheduleId])
+  @@map("shuttle_bookings")
+}
+
+model DriverTelemetryLog {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  clientEventId  String    @unique @map("client_event_id") @db.VarChar(64) // Idempotency UUID from Driver SQLite
+  driverId       String    @map("driver_id") @db.Uuid
+  rideId         String?   @map("ride_id") @db.Uuid
+  seqNumber      Int       @map("seq_number")
+  eventType      String    @map("event_type") @db.VarChar(40) // GPS_BREADCRUMB, STATUS_TRANSITION, WAITING_TICK
+  point          Unsupported("geometry(Point, 4326)")
+  speedKmh       Decimal?  @map("speed_kmh") @db.Decimal(5, 2)
+  headingDeg     Int?      @map("heading_deg")
+  offlineQueued  Boolean   @default(false) @map("offline_queued")
+  recordedAt     DateTime  @map("recorded_at") // Device monotonic/UTC timestamp
+  syncedAt       DateTime  @default(now()) @map("synced_at")
+  payload        Json?
+
+  driver         Driver    @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  ride           Ride?     @relation(fields: [rideId], references: [id])
+
+  @@index([rideId, seqNumber])
+  @@index([driverId, recordedAt])
+  @@map("driver_telemetry_logs")
+}
+
+model SosIncident {
+  id                  String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  rideId              String    @map("ride_id") @db.Uuid
+  driverId            String?   @map("driver_id") @db.Uuid
+  triggeredByUserId   String    @map("triggered_by_user_id") @db.Uuid
+  location            Unsupported("geometry(Point, 4326)")
+  status              SosStatus @default(TRIGGERED)
+  notifiedHotelStaff  Boolean   @default(false) @map("notified_hotel_staff")
+  notifiedDispatch    Boolean   @default(false) @map("notified_dispatch")
+  nearbyRescueDrivers Int       @default(0) @map("nearby_rescue_drivers")
+  resolutionNotes     String?   @map("resolution_notes") @db.Text
+  triggeredAt         DateTime  @default(now()) @map("triggered_at")
+  resolvedAt          DateTime? @map("resolved_at")
+
+  ride                Ride      @relation(fields: [rideId], references: [id], onDelete: Cascade)
+  driver              Driver?   @relation(fields: [driverId], references: [id])
+
+  @@index([status, triggeredAt])
+  @@map("sos_incidents")
+}
+
+
+// ============================================================================
+// 7. MONITORED CHAT SYSTEM (Guest↔Platform, Guest↔Driver, Driver↔Platform)
+// ============================================================================
+
+model ChatChannel {
+  id           String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  rideId       String          @map("ride_id") @db.Uuid
+  channelType  ChatChannelType @map("channel_type")
+  guestId      String          @map("guest_id") @db.Uuid
+  driverId     String?         @map("driver_id") @db.Uuid
+  isActive     Boolean         @default(true) @map("is_active")
+  createdAt    DateTime        @default(now()) @map("created_at")
+  updatedAt    DateTime        @updatedAt @map("updated_at")
+
+  ride         Ride            @relation(fields: [rideId], references: [id], onDelete: Cascade)
+  messages     ChatMessage[]
+
+  @@unique([rideId, channelType])
+  @@index([guestId])
+  @@index([driverId])
+  @@map("chat_channels")
+}
+
+model ChatMessage {
+  id                   String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  channelId            String          @map("channel_id") @db.Uuid
+  senderId             String          @map("sender_id") @db.Uuid
+  senderRole           UserRole        @map("sender_role")
+  messageText          String          @map("message_text") @db.Text
+  attachmentUrl        String?         @map("attachment_url") @db.VarChar(512)
+  translatedText       String?         @map("translated_text") @db.Text
+  targetLanguage       SpokenLanguage? @map("target_language")
+  readAt               DateTime?       @map("read_at")
+  flaggedByModeration  Boolean         @default(false) @map("flagged_by_moderation")
+  flagReason           String?         @map("flag_reason") @db.VarChar(255)
+  sentAt               DateTime        @default(now()) @map("sent_at")
+
+  channel              ChatChannel     @relation(fields: [channelId], references: [id], onDelete: Cascade)
+
+  @@index([channelId, sentAt])
+  @@index([senderId])
+  @@index([flaggedByModeration])
+  @@map("chat_messages")
+}
+
+// ============================================================================
+// 8. PLATFORM CONFIGURATION (Deposit %, Cancellation Policy, Locales, Expansion)
+// ============================================================================
+
+model PlatformConfig {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  key         String   @unique @db.VarChar(64)
+  value       String   @db.Text
+  description String?  @db.VarChar(255)
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("platform_config")
+}

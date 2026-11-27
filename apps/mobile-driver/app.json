@@ -1,0 +1,35 @@
+{
+  "expo": {
+    "name": "Red Sea Chauffeur",
+    "slug": "redsea-chauffeur-driver",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.redseamobility.driver",
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "Tracks pickup arrival and desert highway corridor telemetry for tourist safety.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Maintains encrypted desert highway telemetry across cellular dead zones.",
+        "UIBackgroundModes": ["location"]
+      }
+    },
+    "android": {
+      "package": "com.redseamobility.driver",
+      "permissions": [
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_BACKGROUND_LOCATION",
+        "FOREGROUND_SERVICE"
+      ]
+    },
+    "plugins": [
+      [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "Allow Red Sea Chauffeur to queue desert highway telemetry in the background."
+        }
+      ]
+    ]
+  }
+}
