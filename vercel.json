@@ -1,0 +1,6 @@
+{
+  "buildCommand": "npm --workspace=apps/web run build",
+  "outputDirectory": "apps/web/.next",
+  "installCommand": "npm install --workspaces --if-present",
+  "framework": "nextjs"
+}
