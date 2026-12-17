@@ -3,6 +3,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { apiClient } from '../../lib/api-client';
 import {
+  getStoredAuthToken,
+  getStoredAuthUser,
+  saveAuthSession,
+} from '../../lib/auth-storage';
+import {
   clearOfflineOutbox,
   enqueueOfflineEvent,
   readOfflineOutbox,
@@ -86,10 +91,15 @@ export default function ChauffeurCockpitPage() {
   const [lastTranslatedMsg, setLastTranslatedMsg] = useState<string | null>(
     null
   );
+  const [driverWallet, setDriverWallet] = useState<{
+    name: string;
+    usdCents: number;
+    eurCents: number;
+  }>({ name: 'Karim El-Masry', usdCents: 18500, eurCents: 14200 });
 
   const socketRef = useRef<ReturnType<typeof connectDriverSocket> | null>(null);
 
-  // Restore persisted IndexedDB offline outbox + saved driver JWT on mount
+  // Restore persisted IndexedDB offline outbox + unified driver JWT on mount
   useEffect(() => {
     readOfflineOutbox().then((rows) => {
       if (rows.length > 0) {
@@ -99,19 +109,38 @@ export default function ChauffeurCockpitPage() {
       }
     });
 
-    const saved =
-      typeof window !== 'undefined'
-        ? window.localStorage.getItem('redsea_driver_token')
-        : null;
-    if (saved) {
-      setDriverToken(saved);
-      setDriverId(extractDriverIdFromJwt(saved));
-    }
+    const syncDriverAuth = () => {
+      const saved = getStoredAuthToken();
+      const user = getStoredAuthUser();
+      if (saved && user && (user.role === 'DRIVER' || user.role === 'PLATFORM_ADMIN')) {
+        setDriverToken(saved);
+        setDriverId(user.driverId ?? extractDriverIdFromJwt(saved));
+      } else {
+        setDriverToken(null);
+        setDriverId(null);
+      }
+    };
+
+    syncDriverAuth();
+    window.addEventListener('safaar:auth_changed', syncDriverAuth);
+    return () => window.removeEventListener('safaar:auth_changed', syncDriverAuth);
   }, []);
 
   // Connect Driver Socket.io when authenticated & LTE is online
   useEffect(() => {
-    if (!driverToken || isDeadZoneOffline) {
+    if (!driverToken) return;
+    apiClient
+      .getDriverMe(driverToken)
+      .then((res) => {
+        setDriverWallet({
+          name: res.driver.user.fullName,
+          usdCents: res.driver.walletUsdCents,
+          eurCents: res.driver.walletEurCents,
+        });
+      })
+      .catch(() => undefined);
+
+    if (isDeadZoneOffline) {
       socketRef.current?.disconnect();
       socketRef.current = null;
       return;
@@ -173,9 +202,18 @@ export default function ChauffeurCockpitPage() {
         destination: driverPhoneOrEmail.trim(),
         code: otpCode.trim(),
       });
+      apiClient.setToken(res.accessToken);
+      const savedUser = saveAuthSession(res.accessToken, {
+        ...res.user,
+        userId: res.userId,
+        email: res.user?.email ?? (driverPhoneOrEmail.includes('@') ? driverPhoneOrEmail.trim() : null),
+      });
+      if (savedUser.role !== 'DRIVER' && savedUser.role !== 'PLATFORM_ADMIN') {
+        setSyncNotice(`Account role is ${savedUser.role}. Driver profile required.`);
+        return;
+      }
       setDriverToken(res.accessToken);
-      setDriverId(extractDriverIdFromJwt(res.accessToken));
-      window.localStorage.setItem('redsea_driver_token', res.accessToken);
+      setDriverId(savedUser.driverId ?? extractDriverIdFromJwt(res.accessToken));
       setOtpPreview(null);
     } catch (err) {
       setSyncNotice((err as Error).message);
@@ -299,15 +337,15 @@ export default function ChauffeurCockpitPage() {
               ● {driverToken && driverId ? 'Live Socket Connected' : 'Police Cleared Chauffeur'}
             </div>
             <h1 className="text-base font-bold text-[#13222B]">
-              Karim El-Masry
+              {driverWallet.name}
             </h1>
           </div>
           <div className="flex gap-1.5 text-xs font-bold">
             <span className="rounded-full bg-[#EDF7F3] px-2.5 py-1 text-[#146C53]">
-              {formatMoney(18500, 'USD')}
+              {formatMoney(driverWallet.usdCents, 'USD')}
             </span>
             <span className="rounded-full bg-[#F2EFE9] px-2.5 py-1 text-[#0F2936]">
-              {formatMoney(14200, 'EUR')}
+              {formatMoney(driverWallet.eurCents, 'EUR')}
             </span>
           </div>
         </div>

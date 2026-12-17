@@ -10,9 +10,15 @@ import {
 } from '../services/bidding.service';
 import type { BidSubmissionInput } from '../types/domain';
 
-interface AuthenticatedSocketData {
+export interface AuthenticatedSocketData {
   userId: string;
-  role: 'GUEST' | 'DRIVER' | 'HOTEL_CONCIERGE' | 'DISPATCHER';
+  role:
+    | 'GUEST'
+    | 'DRIVER'
+    | 'HOTEL_CONCIERGE'
+    | 'HOTEL_FINANCE'
+    | 'PLATFORM_ADMIN'
+    | 'DISPATCHER';
   driverId?: string;
   hotelId?: string;
 }
@@ -20,7 +26,11 @@ interface AuthenticatedSocketData {
 export class BiddingRealtimeGateway {
   constructor(
     private readonly io: Server,
-    private readonly biddingEngine: BiddingEngineService
+    private readonly biddingEngine: BiddingEngineService,
+    private readonly authorizeRideAccess?: (
+      rideId: string,
+      auth: AuthenticatedSocketData
+    ) => Promise<boolean>
   ) {}
 
   registerHandlers(): void {
@@ -33,10 +43,23 @@ export class BiddingRealtimeGateway {
       if (auth.role === 'HOTEL_CONCIERGE' && auth.hotelId) {
         socket.join(`hotel:${auth.hotelId}`);
       }
+      if (auth.role === 'PLATFORM_ADMIN' || auth.role === 'DISPATCHER') {
+        socket.join('dispatch:global');
+      }
 
-      // Guest or Concierge joins ride bidding room
+      // Guest or Concierge joins ride bidding room (authorized)
       socket.on('ride:join', async (payload: { rideId: string }) => {
         if (!payload?.rideId) return;
+        if (this.authorizeRideAccess) {
+          const allowed = await this.authorizeRideAccess(payload.rideId, auth);
+          if (!allowed) {
+            socket.emit('ride:error', {
+              rideId: payload.rideId,
+              error: 'Forbidden: Not authorized for this ride.',
+            });
+            return;
+          }
+        }
         await socket.join(`ride:${payload.rideId}`);
         socket.emit('ride:joined', { rideId: payload.rideId });
       });
@@ -80,6 +103,23 @@ export class BiddingRealtimeGateway {
           ack?: (res: { ok: boolean; error?: string; data?: unknown }) => void
         ) => {
           try {
+            if (
+              !['GUEST', 'HOTEL_CONCIERGE', 'PLATFORM_ADMIN', 'DISPATCHER'].includes(
+                auth.role
+              )
+            ) {
+              ack?.({ ok: false, error: 'Forbidden: Role cannot accept bids.' });
+              return;
+            }
+
+            if (this.authorizeRideAccess) {
+              const allowed = await this.authorizeRideAccess(payload.rideId, auth);
+              if (!allowed) {
+                ack?.({ ok: false, error: 'Forbidden: Not authorized for this ride.' });
+                return;
+              }
+            }
+
             const result = await this.biddingEngine.acceptBidAtomically(
               payload.rideId,
               payload.bidId,

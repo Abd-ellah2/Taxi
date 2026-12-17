@@ -4,6 +4,10 @@ import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { I18nProvider, useTranslation } from '../lib/i18n';
+import {
+  type AuthUserSession,
+  getStoredAuthUser,
+} from '../lib/auth-storage';
 import { LanguageSelector } from './LanguageSelector';
 import { AppInstallChoicePrompt } from './AppInstallChoicePrompt';
 import { ServiceWorkerRegister } from './ServiceWorkerRegister';
@@ -54,7 +58,7 @@ function NavTabs() {
 function HeaderBar() {
   const { t } = useTranslation();
   const [isStandalone, setIsStandalone] = useState(false);
-  const [authUser, setAuthUser] = useState<{ email?: string; role?: string } | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUserSession | null>(null);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -63,15 +67,11 @@ function HeaderBar() {
         Boolean((navigator as any).standalone);
       setIsStandalone(inStandalone);
 
-      const saved = localStorage.getItem('safaar_auth_user');
-      if (saved) {
-        try {
-          setAuthUser(JSON.parse(saved));
-        } catch {}
-      }
+      setAuthUser(getStoredAuthUser());
 
-      const handleAuthChange = (e: any) => {
-        setAuthUser(e.detail);
+      const handleAuthChange = (e: Event) => {
+        const customEvt = e as CustomEvent<AuthUserSession | null>;
+        setAuthUser(customEvt.detail ?? getStoredAuthUser());
       };
       window.addEventListener('safaar:auth_changed', handleAuthChange);
       return () => {
@@ -120,15 +120,16 @@ function HeaderBar() {
           <Link
             href="/login"
             className="flex items-center gap-1 rounded-xl bg-[#F0EDE5] border border-[#D5CFBF] px-2 py-1 text-[10px] font-bold text-[#0F2936] hover:bg-[#E5E0D5] transition"
-            title={authUser.email}
+            title={authUser.email ?? authUser.fullName}
           >
             <span className="text-xs">👤</span>
-            <span className="max-w-[50px] truncate">
-              {authUser.role === 'PLATFORM_ADMIN'
+            <span className="max-w-[56px] truncate">
+              {authUser.role === 'PLATFORM_ADMIN' || authUser.role === 'DISPATCHER'
                 ? 'Admin'
                 : authUser.role === 'DRIVER'
                 ? 'Driver'
-                : authUser.role === 'HOTEL_CONCIERGE'
+                : authUser.role === 'HOTEL_CONCIERGE' ||
+                  authUser.role === 'HOTEL_FINANCE'
                 ? 'Hotel'
                 : 'Guest'}
             </span>

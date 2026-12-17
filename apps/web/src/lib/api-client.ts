@@ -15,6 +15,11 @@ import type {
   VehicleClass,
 } from '../types/booking';
 
+import {
+  type AuthUserSession,
+  getStoredAuthToken,
+} from './auth-storage';
+
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || '';
 
 export interface QrSessionResponse {
@@ -112,11 +117,7 @@ async function requestJson<T>(
 
   try {
     const effectiveToken =
-      options.token ??
-      storedToken ??
-      (typeof window !== 'undefined'
-        ? localStorage.getItem('safaar_auth_token')
-        : null);
+      options.token ?? storedToken ?? getStoredAuthToken();
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -150,10 +151,7 @@ export const apiClient = {
 
   getToken(): string | null {
     if (storedToken) return storedToken;
-    if (typeof window !== 'undefined') {
-      return localStorage.getItem('safaar_auth_token');
-    }
-    return null;
+    return getStoredAuthToken();
   },
 
   checkHealth() {
@@ -202,13 +200,20 @@ export const apiClient = {
     destination: string;
     code: string;
   }) {
-    return requestJson<{ accessToken: string; userId: string }>(
-      '/v1/auth/otp/verify',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    );
+    return requestJson<{
+      accessToken: string;
+      userId: string;
+      user?: AuthUserSession;
+    }>('/v1/auth/otp/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getMe(token?: string) {
+    return requestJson<{ user: AuthUserSession }>('/v1/auth/me', {
+      token,
+    });
   },
 
   getFxRate(from: SupportedCurrency, to: SupportedCurrency) {
@@ -266,6 +271,35 @@ export const apiClient = {
     return requestJson<Record<string, unknown>>(`/v1/rides/${rideId}`, {
       token,
     });
+  },
+
+  getRideLocation(rideId: string, token: string) {
+    return requestJson<{
+      pickupCoords: GeoCoords;
+      dropoffCoords: GeoCoords;
+      driverLocation: { lat: number; lng: number; updatedAt: string | null } | null;
+    }>(`/v1/rides/${rideId}/location`, { token });
+  },
+
+  getRidePermitManifest(rideId: string, token: string) {
+    return requestJson<{
+      bookingRef: string;
+      pickupAddress: string;
+      dropoffAddress: string;
+      scheduledPickupAt: string | null;
+      driverName: string | null;
+      tourismLicenseNumber: string | null;
+      vehiclePlate: string | null;
+      permits: Array<{
+        id: string;
+        highwayCorridor: string;
+        passengerFullName: string;
+        nationality: string;
+        passportHashPrefix: string;
+        status: string;
+        purgeScheduledAt: string;
+      }>;
+    }>(`/v1/rides/${rideId}/permits/manifest`, { token });
   },
 
   createPaymentIntent(token: string, rideId: string) {
@@ -350,6 +384,22 @@ export const apiClient = {
       `/v1/concierge/hotels/${hotelId}/gate-monitor`,
       { token }
     );
+  },
+
+  listHotelInvoices(token: string, hotelId: string) {
+    return requestJson<{
+      invoices: Array<{
+        id: string;
+        invoiceNumber: string;
+        billingPeriodStart: string;
+        billingPeriodEnd: string;
+        currency: SupportedCurrency;
+        grossRoomFolioCents: number;
+        hotelCommissionCents: number;
+        netPayableByHotelCents: number;
+        status: string;
+      }>;
+    }>(`/v1/concierge/hotels/${hotelId}/invoices`, { token });
   },
 
   generateMonthlyInvoice(
@@ -513,6 +563,34 @@ export const apiClient = {
     });
   },
 
+  createRemainderIntent(rideId: string, token: string) {
+    return requestJson<{
+      paymentIntentId: string;
+      clientSecret: string | null;
+      currency: SupportedCurrency;
+      amountCents: number;
+      remainderAmountCents: number;
+    }>(`/v1/bookings/${rideId}/remainder/intent`, {
+      method: 'POST',
+      token,
+    });
+  },
+
+  settleRemainder(
+    rideId: string,
+    token: string,
+    payload: {
+      paymentMethod: 'STRIPE_CARD' | 'CASH_DRIVER';
+      remainderStripeIntentId?: string;
+    }
+  ) {
+    return requestJson<any>(`/v1/bookings/${rideId}/remainder/settle`, {
+      method: 'POST',
+      token,
+      body: JSON.stringify(payload),
+    });
+  },
+
   cancelBooking(rideId: string, token: string, reason?: string) {
     return requestJson<{
       ride: any;
@@ -647,5 +725,104 @@ export const apiClient = {
       token,
       body: JSON.stringify({ status }),
     });
+  },
+
+  getAdminSosIncidents(token: string) {
+    return requestJson<{
+      incidents: Array<{
+        id: string;
+        ride_id: string;
+        booking_ref: string;
+        status: string;
+        hotel_name: string | null;
+        security_hotline: string | null;
+        lat: number;
+        lng: number;
+        nearby_rescue_drivers: number;
+        resolution_notes: string | null;
+        triggered_at: string;
+        resolved_at: string | null;
+      }>;
+    }>('/v1/admin/sos', { token });
+  },
+
+  updateAdminSosStatus(
+    incidentId: string,
+    token: string,
+    status: 'ACKNOWLEDGED_DISPATCH' | 'RESCUE_EN_ROUTE' | 'RESOLVED' | 'FALSE_ALARM',
+    resolutionNotes?: string
+  ) {
+    return requestJson<any>(`/v1/admin/sos/${incidentId}/status`, {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ status, resolutionNotes }),
+    });
+  },
+
+  getAdminHotels(token: string) {
+    return requestJson<{
+      hotels: Array<{
+        id: string;
+        code: string;
+        name: string;
+        corridor: string;
+        billingCurrency: SupportedCurrency;
+        commissionRateBps: number;
+        allowRoomFolioCharge: boolean;
+        maxRoomFolioRideCents: number;
+        qrAccessToken: string;
+        securityHotline: string;
+        isActive: boolean;
+      }>;
+    }>('/v1/admin/hotels', { token });
+  },
+
+  updateAdminHotel(
+    hotelId: string,
+    token: string,
+    payload: {
+      commissionRateBps?: number;
+      allowRoomFolioCharge?: boolean;
+      maxRoomFolioRideCents?: number;
+      isActive?: boolean;
+    }
+  ) {
+    return requestJson<any>(`/v1/admin/hotels/${hotelId}`, {
+      method: 'PATCH',
+      token,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getAdminTransactions(token: string) {
+    return requestJson<{
+      transactions: Array<{
+        id: string;
+        type: string;
+        paymentMethod: PaymentMethod;
+        currency: SupportedCurrency;
+        amountCents: number;
+        status: string;
+        createdAt: string;
+        ride?: { bookingRef: string } | null;
+        user?: { fullName: string; email: string | null } | null;
+      }>;
+    }>('/v1/admin/transactions', { token });
+  },
+
+  getDriverMe(token: string) {
+    return requestJson<{
+      driver: {
+        id: string;
+        verificationStatus: string;
+        tourismLicenseNumber: string;
+        walletUsdCents: number;
+        walletEurCents: number;
+        ratingAvg: number;
+        totalTrips: number;
+        user: { fullName: string };
+      };
+      activeRides: any[];
+    }>('/v1/driver/me', { token });
   },
 };

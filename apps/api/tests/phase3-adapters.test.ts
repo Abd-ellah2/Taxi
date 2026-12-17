@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { OtpDeliveryService } from '../src/services/otp-delivery.service';
+import { NotificationService } from '../src/services/notification.service';
+import { HttpChatTranslationProvider } from '../src/services/chat-translation.service';
 import { S3SigV4ObjectStorage } from '../src/workers/cloud-vault-adapters';
 import { ExchangeRateService } from '../src/services/fx.service';
 
@@ -109,4 +111,46 @@ test('ExchangeRateService.fetchAndSyncFromUpstream updates USD/EUR pairs from Fr
   });
   assert.equal(offlineRes.source, 'FALLBACK_CONFIG');
   assert.equal(offlineRes.usdToEur, 0.92);
+});
+
+test('NotificationService & HttpChatTranslationProvider dispatch cleanly when configured', async () => {
+  const urls: string[] = [];
+  const mockFetch: typeof fetch = async (input) => {
+    urls.push(String(input));
+    if (String(input).includes('deepl')) {
+      return new Response(
+        JSON.stringify({ translations: [{ text: 'Ich bin am Haupttor.' }] }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify({ id: 'ok' }), { status: 200 });
+  };
+
+  const notif = new NotificationService({
+    resendApiKey: 're_test_1',
+    whatsappToken: 'wa_test_1',
+    whatsappPhoneNumberId: '12345',
+    fetchImpl: mockFetch,
+  });
+
+  await notif.notifyDepositConfirmed({
+    email: 'guest@example.com',
+    whatsappPhone: '+491701234567',
+    bookingRef: 'RS-ADV-2026-100001',
+    depositFormatted: '€30.00',
+    pickupAddress: 'Hurghada Airport',
+    dropoffAddress: 'Sahl Hasheesh',
+  });
+  assert.equal(urls.length, 2);
+
+  const translator = new HttpChatTranslationProvider({
+    deeplApiKey: 'deepl-test:fx',
+    fetchImpl: mockFetch,
+  });
+  const translated = await translator.translate(
+    'I am at the main gate.',
+    'EN',
+    'DE'
+  );
+  assert.equal(translated, 'Ich bin am Haupttor.');
 });

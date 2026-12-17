@@ -15,6 +15,7 @@ import {
 } from '../types/domain';
 import { GeofencePricingService } from './geofence-pricing.service';
 import { StripePaymentService } from './stripe-payment.service';
+import type { NotificationService } from './notification.service';
 
 export interface CreateAdvanceBookingInput {
   guestId: string;
@@ -55,7 +56,8 @@ export class BookingService {
   constructor(
     private readonly prisma: PrismaClient,
     private readonly pricingService: GeofencePricingService,
-    private readonly stripeService?: StripePaymentService
+    private readonly stripeService?: StripePaymentService,
+    private readonly notificationService?: NotificationService
   ) {}
 
   /**
@@ -261,6 +263,23 @@ export class BookingService {
       );
     }
 
+    const requiredDepositCents =
+      ride.depositAmountCents ??
+      applyBasisPoints(ride.baseFareCents, BookingService.DEFAULT_DEPOSIT_BPS);
+
+    if (params.amountCents < requiredDepositCents) {
+      throw new Error(
+        `Deposit amount (${params.amountCents}) is less than required 30% deposit (${requiredDepositCents}).`
+      );
+    }
+
+    if (this.stripeService) {
+      await this.stripeService.verifyPaymentIntentSucceeded(
+        params.stripePaymentIntentId,
+        requiredDepositCents
+      );
+    }
+
     const updatedRide = await this.prisma.ride.update({
       where: { id: params.rideId },
       data: {
@@ -293,6 +312,18 @@ export class BookingService {
           senderRole: 'PLATFORM_ADMIN',
           messageText: `✅ 30% Deposit confirmed! Your private transfer is secured. Free cancellation is available until ${deadlineStr}. Your chauffeur will be assigned prior to pickup.`,
         },
+      });
+    }
+
+    if (this.notificationService && ride.guest) {
+      const symbol = ride.currency === 'EUR' ? '€' : '$';
+      await this.notificationService.notifyDepositConfirmed({
+        email: ride.guest.email,
+        whatsappPhone: ride.guest.whatsappPhone,
+        bookingRef: ride.bookingRef,
+        depositFormatted: `${symbol}${(requiredDepositCents / 100).toFixed(2)}`,
+        pickupAddress: ride.pickupAddress,
+        dropoffAddress: ride.dropoffAddress,
       });
     }
 
@@ -396,6 +427,17 @@ export class BookingService {
       },
     });
 
+    if (this.notificationService && ride.guest) {
+      await this.notificationService.notifyDriverAssigned({
+        email: ride.guest.email,
+        whatsappPhone: ride.guest.whatsappPhone,
+        bookingRef: ride.bookingRef,
+        driverName: driver.user.fullName,
+        vehicleLabel: `${selectedVehicle.color} ${selectedVehicle.make} ${selectedVehicle.model}`,
+        plateNumber: selectedVehicle.plateNumber,
+      });
+    }
+
     return updatedRide;
   }
 
@@ -442,12 +484,30 @@ export class BookingService {
         ? 'CANCELLED_BY_GUEST'
         : 'CANCELLED_BY_DRIVER';
 
+    let stripeRefundId: string | null = null;
+    if (
+      refundAmountCents > 0 &&
+      ride.depositStripeIntentId &&
+      this.stripeService
+    ) {
+      const refundRes = await this.stripeService.refundPaymentIntent({
+        paymentIntentId: ride.depositStripeIntentId,
+        rideId: ride.id,
+        userId: ride.guestId,
+        amountCents: refundAmountCents,
+        currency: ride.currency as SupportedCurrency,
+        reason: params.reason,
+      });
+      stripeRefundId = refundRes.refundId;
+    }
+
     const updatedRide = await this.prisma.ride.update({
       where: { id: params.rideId },
       data: {
         status: newStatus,
         cancelledAt: now,
         refundAmountCents,
+        ...(stripeRefundId ? { paymentStatus: 'REFUNDED' } : {}),
         notes: params.reason
           ? `${ride.notes ?? ''}\nCancellation Reason: ${params.reason}`.trim()
           : ride.notes,
@@ -470,10 +530,29 @@ export class BookingService {
       });
     }
 
+    if (this.notificationService) {
+      const guest = await this.prisma.user
+        .findUnique({
+          where: { id: ride.guestId },
+          select: { email: true, whatsappPhone: true },
+        })
+        .catch(() => null);
+      if (guest) {
+        const symbol = ride.currency === 'EUR' ? '€' : '$';
+        await this.notificationService.notifyBookingCancelled({
+          email: guest.email,
+          whatsappPhone: guest.whatsappPhone,
+          bookingRef: ride.bookingRef,
+          refundFormatted: `${symbol}${(refundAmountCents / 100).toFixed(2)}`,
+        });
+      }
+    }
+
     return {
       ride: updatedRide,
       refundAmountCents,
       refundPercent: depositCents > 0 ? (refundAmountCents / depositCents) * 100 : 0,
+      stripeRefundId,
     };
   }
 
@@ -491,10 +570,25 @@ export class BookingService {
     });
 
     if (!ride) throw new Error('Ride not found.');
+    if (ride.remainderPaidAt) {
+      throw new Error('Remainder for this booking has already been settled.');
+    }
 
     const remainderCents =
       ride.remainderAmountCents ??
       (ride.agreedFareCents ? Math.round(ride.agreedFareCents * 0.7) : 0);
+
+    if (params.paymentMethod === 'STRIPE_CARD') {
+      if (!params.remainderStripeIntentId) {
+        throw new Error('remainderStripeIntentId is required for STRIPE_CARD settlement.');
+      }
+      if (this.stripeService) {
+        await this.stripeService.verifyPaymentIntentSucceeded(
+          params.remainderStripeIntentId,
+          remainderCents
+        );
+      }
+    }
 
     const updatedRide = await this.prisma.ride.update({
       where: { id: params.rideId },
@@ -505,7 +599,7 @@ export class BookingService {
         paymentStatus:
           params.paymentMethod === 'STRIPE_CARD' ? 'CAPTURED' : 'SETTLED_CASH',
         status: 'COMPLETED',
-        completedAt: new Date(),
+        completedAt: ride.completedAt ?? new Date(),
         totalChargedCents: (ride.depositAmountCents ?? 0) + remainderCents,
       },
     });

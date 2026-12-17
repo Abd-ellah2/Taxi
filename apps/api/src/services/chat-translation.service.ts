@@ -62,6 +62,105 @@ export interface ExternalTranslationProvider {
   ): Promise<string>;
 }
 
+const LANG_NAMES: Record<SpokenLanguage, string> = {
+  EN: 'English',
+  DE: 'German',
+  RU: 'Russian',
+  IT: 'Italian',
+  FR: 'French',
+  AR: 'Arabic',
+};
+
+export class HttpChatTranslationProvider implements ExternalTranslationProvider {
+  constructor(
+    private readonly config: {
+      openaiApiKey?: string;
+      openaiBaseUrl?: string;
+      deeplApiKey?: string;
+      fetchImpl?: typeof fetch;
+    } = {}
+  ) {}
+
+  async translate(
+    text: string,
+    from: SpokenLanguage,
+    to: SpokenLanguage
+  ): Promise<string> {
+    const fetchFn = this.config.fetchImpl ?? fetch;
+
+    if (this.config.deeplApiKey) {
+      const host = this.config.deeplApiKey.endsWith(':fx')
+        ? 'https://api-free.deepl.com'
+        : 'https://api.deepl.com';
+      const res = await fetchFn(`${host}/v2/translate`, {
+        method: 'POST',
+        headers: {
+          Authorization: `DeepL-Auth-Key ${this.config.deeplApiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          text: [text],
+          source_lang: from,
+          target_lang: to,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          translations?: Array<{ text?: string }>;
+        };
+        if (data.translations?.[0]?.text) return data.translations[0].text;
+      }
+    }
+
+    if (this.config.openaiApiKey) {
+      const base =
+        this.config.openaiBaseUrl ?? 'https://api.openai.com/v1';
+      const res = await fetchFn(`${base}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.config.openaiApiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'gpt-4o-mini',
+          temperature: 0.1,
+          messages: [
+            {
+              role: 'system',
+              content: `Translate the hospitality chauffeur chat message concisely from ${LANG_NAMES[from]} to ${LANG_NAMES[to]}. Return only the translated text.`,
+            },
+            { role: 'user', content: text },
+          ],
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const out = data.choices?.[0]?.message?.content?.trim();
+        if (out) return out;
+      }
+    }
+
+    return `[${to}] ${text}`;
+  }
+}
+
+export function createConfiguredTranslationService(
+  env: Record<string, string | undefined> = process.env
+): ChatTranslationService {
+  if (env.DEEPL_API_KEY || env.OPENAI_API_KEY) {
+    return new ChatTranslationService(
+      new HttpChatTranslationProvider({
+        deeplApiKey: env.DEEPL_API_KEY,
+        openaiApiKey: env.OPENAI_API_KEY,
+        openaiBaseUrl: env.OPENAI_BASE_URL,
+      })
+    );
+  }
+  return new ChatTranslationService();
+}
+
 export class ChatTranslationService {
   constructor(private readonly provider?: ExternalTranslationProvider) {}
 

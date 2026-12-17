@@ -8,6 +8,7 @@ import { CorridorMapPreview } from './CorridorMapPreview';
 import { CurrencyToggle } from './CurrencyToggle';
 import { LiveBidCard } from './LiveBidCard';
 import { PassportVaultSheet } from './PassportVaultSheet';
+import { StripeCheckoutPanel } from './StripeCheckoutPanel';
 import {
   type AddonOption,
   type BookingMode,
@@ -274,6 +275,10 @@ export function GuestBookingFlow() {
   const [flightNotice, setFlightNotice] = useState<string | null>(null);
   const [sosNotice, setSosNotice] = useState<string | null>(null);
   const [permitId, setPermitId] = useState<string | null>(null);
+  const [liveDriverCoords, setLiveDriverCoords] = useState<{
+    lat: number;
+    lng: number;
+  } | null>(null);
 
   const [confirmedBooking, setConfirmedBooking] = useState<{
     rideId: string;
@@ -281,7 +286,9 @@ export function GuestBookingFlow() {
     totalCents: number;
     driverName?: string;
     vehicleModel?: string;
+    paymentIntentId?: string | null;
     stripeClientSecret?: string | null;
+    cardPaid?: boolean;
   } | null>(null);
 
   const socketHandleRef = useRef<ReturnType<typeof connectRideSocket> | null>(
@@ -585,12 +592,14 @@ export function GuestBookingFlow() {
         });
 
         let stripeClientSecret: string | null = null;
+        let paymentIntentId: string | null = null;
         if (paymentMethod === 'STRIPE_CARD') {
           const pi = await apiClient.createPaymentIntent(
             authToken,
             created.rideId
           );
           stripeClientSecret = pi.clientSecret;
+          paymentIntentId = pi.paymentIntentId;
         }
 
         setActiveRideId(created.rideId);
@@ -598,7 +607,9 @@ export function GuestBookingFlow() {
           rideId: created.rideId,
           ref: created.bookingRef,
           totalCents: created.quote.totalEstimatedCents,
+          paymentIntentId,
           stripeClientSecret,
+          cardPaid: false,
         });
       } else {
         const previewRideId = `preview_${Date.now()}`;
@@ -670,6 +681,9 @@ export function GuestBookingFlow() {
                 `Flight ${adj.flightNumber} delayed +${adj.delayMinutes}m · Pickup updated automatically`
               );
             },
+            onDriverLocation: (loc) => {
+              setLiveDriverCoords({ lat: loc.lat, lng: loc.lng });
+            },
           }
         );
       } else {
@@ -697,6 +711,7 @@ export function GuestBookingFlow() {
       }
       if (winningBid) {
         let stripeClientSecret: string | null = null;
+        let paymentIntentId: string | null = null;
         if (paymentMethod === 'STRIPE_CARD' && authToken && activeRideId) {
           try {
             const pi = await apiClient.createPaymentIntent(
@@ -704,6 +719,7 @@ export function GuestBookingFlow() {
               activeRideId
             );
             stripeClientSecret = pi.clientSecret;
+            paymentIntentId = pi.paymentIntentId;
           } catch {
             // Optional if Stripe secret not configured
           }
@@ -714,7 +730,9 @@ export function GuestBookingFlow() {
           totalCents: winningBid.offerAmountCents + addonsTotalCents,
           driverName: winningBid.driverName,
           vehicleModel: winningBid.vehicleModel,
+          paymentIntentId,
           stripeClientSecret,
+          cardPaid: false,
         });
       }
       return;
@@ -843,9 +861,25 @@ export function GuestBookingFlow() {
               {confirmedBooking.vehicleModel ?? vehicleClass.replace('_', ' ')} ·
               Pickup at {hotelSession.hotelName} Main Gate
             </p>
-            {confirmedBooking.stripeClientSecret && (
-              <p className="mt-2 rounded-xl bg-[#F6F5F0] px-3 py-1.5 text-[11px] text-[#526773]">
-                Stripe Card Intent Ready ({currency})
+            {confirmedBooking.paymentIntentId && !confirmedBooking.cardPaid && (
+              <div className="mt-3">
+                <StripeCheckoutPanel
+                  title="Complete Transfer Payment"
+                  amountCents={confirmedBooking.totalCents}
+                  currency={currency}
+                  paymentIntentId={confirmedBooking.paymentIntentId}
+                  clientSecret={confirmedBooking.stripeClientSecret ?? null}
+                  onSuccess={() => {
+                    setConfirmedBooking((prev) =>
+                      prev ? { ...prev, cardPaid: true } : prev
+                    );
+                  }}
+                />
+              </div>
+            )}
+            {confirmedBooking.cardPaid && (
+              <p className="mt-2 rounded-xl bg-[#EDF7F3] px-3 py-1.5 text-[11px] font-semibold text-[#146C53]">
+                ✓ Card Payment Confirmed ({currency})
               </p>
             )}
             <div className="mt-4 grid grid-cols-2 gap-2">
@@ -996,7 +1030,7 @@ export function GuestBookingFlow() {
           </div>
         </section>
 
-        {/* Corridor Interactive Vector Map Preview */}
+        {/* Live Interactive Corridor Map */}
         <CorridorMapPreview
           pickupLabel={hotelSession.hotelName}
           dropoffLabel={destination.label}
@@ -1005,6 +1039,9 @@ export function GuestBookingFlow() {
           durationMin={durationMin}
           requiresPermit={requiresCheckpointPermit}
           driverApproaching={Boolean(confirmedBooking)}
+          pickupCoords={hotelSession.pickupCoords}
+          dropoffCoords={destination.coords}
+          driverCoords={liveDriverCoords}
         />
 
         {/* Horizontal Mobile Vehicle Selector */}

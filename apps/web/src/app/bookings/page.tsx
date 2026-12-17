@@ -3,8 +3,17 @@
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { apiClient } from '../../lib/api-client';
+import {
+  clearAuthSession,
+  getStoredAuthToken,
+  getStoredAuthUser,
+  saveAuthSession,
+} from '../../lib/auth-storage';
 import { useTranslation } from '../../lib/i18n';
-import type { BookingRecord, ChatChannel, ChatMessage } from '../../types/booking';
+import { StripeCheckoutPanel } from '../../components/StripeCheckoutPanel';
+import { CorridorMapPreview } from '../../components/CorridorMapPreview';
+import { connectRideSocket } from '../../lib/socket-client';
+import type { BookingRecord, ChatChannel, ChatMessage, GeoCoords, SupportedCurrency } from '../../types/booking';
 import { formatMoney } from '../../types/booking';
 
 export default function MyBookingsPage() {
@@ -22,17 +31,52 @@ export default function MyBookingsPage() {
   const [devOtp, setDevOtp] = useState<string>('');
   const [otpCode, setOtpCode] = useState<string>('');
   const [statusText, setStatusText] = useState<string>('');
+  const [activeCheckout, setActiveCheckout] = useState<{
+    rideId: string;
+    bookingRef: string;
+    stage: 'DEPOSIT' | 'REMAINDER';
+    amountCents: number;
+    currency: SupportedCurrency;
+    paymentIntentId: string;
+    clientSecret: string | null;
+  } | null>(null);
+  const [trackingRide, setTrackingRide] = useState<{
+    ride: BookingRecord;
+    pickupCoords: GeoCoords;
+    dropoffCoords: GeoCoords;
+    driverCoords: GeoCoords | null;
+    updatedAt: string | null;
+    manifest: {
+      driverName: string | null;
+      tourismLicenseNumber: string | null;
+      vehiclePlate: string | null;
+      permits: Array<{
+        id: string;
+        highwayCorridor: string;
+        passengerFullName: string;
+        nationality: string;
+        passportHashPrefix: string;
+        status: string;
+      }>;
+    } | null;
+  } | null>(null);
 
   useEffect(() => {
-    const savedToken =
-      localStorage.getItem('redsea_guest_token') ||
-      localStorage.getItem('redsea_jwt_token');
-    if (savedToken) {
-      setToken(savedToken);
-      loadBookings(savedToken);
-    } else {
-      setLoading(false);
-    }
+    const syncAuth = () => {
+      const savedToken = getStoredAuthToken();
+      if (savedToken) {
+        setToken(savedToken);
+        loadBookings(savedToken);
+      } else {
+        setToken('');
+        setBookings([]);
+        setLoading(false);
+      }
+    };
+
+    syncAuth();
+    window.addEventListener('safaar:auth_changed', syncAuth);
+    return () => window.removeEventListener('safaar:auth_changed', syncAuth);
   }, []);
 
   const loadBookings = async (authToken: string) => {
@@ -68,8 +112,13 @@ export default function MyBookingsPage() {
     try {
       setLoading(true);
       const res = await apiClient.verifyOtp({ channel: 'EMAIL', destination: emailInput.trim(), code });
+      apiClient.setToken(res.accessToken);
+      saveAuthSession(res.accessToken, {
+        ...res.user,
+        userId: res.userId,
+        email: res.user?.email ?? emailInput.trim(),
+      });
       setToken(res.accessToken);
-      localStorage.setItem('redsea_guest_token', res.accessToken);
       loadBookings(res.accessToken);
     } catch (err) {
       setStatusText((err as Error).message);
@@ -77,6 +126,55 @@ export default function MyBookingsPage() {
       setLoading(false);
     }
   };
+
+  const handleOpenLiveTracking = async (ride: BookingRecord) => {
+    try {
+      setStatusText('');
+      const [locRes, manifestRes] = await Promise.allSettled([
+        apiClient.getRideLocation(ride.id, token),
+        apiClient.getRidePermitManifest(ride.id, token),
+      ]);
+      const loc =
+        locRes.status === 'fulfilled'
+          ? locRes.value
+          : {
+              pickupCoords: { lat: 27.0406, lng: 33.8889 },
+              dropoffCoords: { lat: 27.1783, lng: 33.7994 },
+              driverLocation: null,
+            };
+      setTrackingRide({
+        ride,
+        pickupCoords: loc.pickupCoords,
+        dropoffCoords: loc.dropoffCoords,
+        driverCoords: loc.driverLocation
+          ? { lat: loc.driverLocation.lat, lng: loc.driverLocation.lng }
+          : null,
+        updatedAt: loc.driverLocation?.updatedAt ?? null,
+        manifest:
+          manifestRes.status === 'fulfilled' ? manifestRes.value : null,
+      });
+    } catch (err) {
+      setStatusText((err as Error).message);
+    }
+  };
+
+  useEffect(() => {
+    if (!trackingRide || !token) return;
+    const handle = connectRideSocket(token, trackingRide.ride.id, {
+      onDriverLocation: (loc) => {
+        setTrackingRide((prev) =>
+          prev && prev.ride.id === loc.rideId
+            ? {
+                ...prev,
+                driverCoords: { lat: loc.lat, lng: loc.lng },
+                updatedAt: loc.recordedAtIso,
+              }
+            : prev
+        );
+      },
+    });
+    return () => handle.disconnect();
+  }, [trackingRide?.ride.id, token]);
 
   const handleOpenChat = async (ride: BookingRecord) => {
     setSelectedRide(ride);
@@ -115,6 +213,66 @@ export default function MyBookingsPage() {
     } catch (err) {
       setStatusText((err as Error).message);
     }
+  };
+
+  const handleStartCheckout = async (
+    b: BookingRecord,
+    stage: 'DEPOSIT' | 'REMAINDER'
+  ) => {
+    try {
+      setLoading(true);
+      setStatusText('');
+      if (stage === 'DEPOSIT') {
+        const intent = await apiClient.createDepositIntent(b.id, token);
+        setActiveCheckout({
+          rideId: b.id,
+          bookingRef: b.bookingRef,
+          stage: 'DEPOSIT',
+          amountCents: intent.depositAmountCents,
+          currency: intent.currency,
+          paymentIntentId: intent.paymentIntentId,
+          clientSecret: intent.clientSecret,
+        });
+      } else {
+        const intent = await apiClient.createRemainderIntent(b.id, token);
+        setActiveCheckout({
+          rideId: b.id,
+          bookingRef: b.bookingRef,
+          stage: 'REMAINDER',
+          amountCents: intent.remainderAmountCents,
+          currency: intent.currency,
+          paymentIntentId: intent.paymentIntentId,
+          clientSecret: intent.clientSecret,
+        });
+      }
+    } catch (err) {
+      setStatusText((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCheckoutSuccess = async (paymentIntentId: string) => {
+    if (!activeCheckout) return;
+    if (activeCheckout.stage === 'DEPOSIT') {
+      await apiClient.confirmDeposit(activeCheckout.rideId, token, {
+        stripePaymentIntentId: paymentIntentId,
+        amountCents: activeCheckout.amountCents,
+      });
+      setStatusText(
+        `30% Deposit confirmed for ${activeCheckout.bookingRef}. Free cancellation available until 24h before pickup.`
+      );
+    } else {
+      await apiClient.settleRemainder(activeCheckout.rideId, token, {
+        paymentMethod: 'STRIPE_CARD',
+        remainderStripeIntentId: paymentIntentId,
+      });
+      setStatusText(
+        `70% Remainder paid and settled for ${activeCheckout.bookingRef}.`
+      );
+    }
+    setActiveCheckout(null);
+    await loadBookings(token);
   };
 
   const handleCancelBooking = async (rideId: string) => {
@@ -229,6 +387,75 @@ export default function MyBookingsPage() {
       {statusText && (
         <div className="rounded-2xl bg-[#FEF3C7] p-3 text-xs text-[#92400E]">
           {statusText}
+        </div>
+      )}
+
+      {activeCheckout && (
+        <StripeCheckoutPanel
+          title={`${
+            activeCheckout.stage === 'DEPOSIT'
+              ? 'Pay 30% Booking Deposit'
+              : 'Pay 70% Remaining Balance'
+          } · ${activeCheckout.bookingRef}`}
+          amountCents={activeCheckout.amountCents}
+          currency={activeCheckout.currency}
+          paymentIntentId={activeCheckout.paymentIntentId}
+          clientSecret={activeCheckout.clientSecret}
+          onSuccess={handleCheckoutSuccess}
+          onCancel={() => setActiveCheckout(null)}
+        />
+      )}
+
+      {trackingRide && (
+        <div className="rounded-3xl border border-[#E6E2D8] bg-white p-4 shadow-sm space-y-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <p className="text-xs font-bold text-[#0F2936]">
+                Live GPS &amp; Permit Manifest · {trackingRide.ride.bookingRef}
+              </p>
+              <p className="text-[10px] text-[#5A6B75]">
+                {trackingRide.updatedAt
+                  ? `Last chauffeur telemetry: ${new Date(trackingRide.updatedAt).toLocaleTimeString()}`
+                  : 'Awaiting chauffeur GPS telemetry'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setTrackingRide(null)}
+              className="rounded-full bg-[#F2EFE9] px-2.5 py-1 text-xs font-bold text-slate-600"
+            >
+              ✕ Close
+            </button>
+          </div>
+
+          <CorridorMapPreview
+            pickupLabel={trackingRide.ride.pickupAddress}
+            dropoffLabel={trackingRide.ride.dropoffAddress}
+            dropoffZoneCode="HRG_APT"
+            distanceKm={0}
+            durationMin={0}
+            requiresPermit={Boolean(trackingRide.manifest?.permits.length)}
+            pickupCoords={trackingRide.pickupCoords}
+            dropoffCoords={trackingRide.dropoffCoords}
+            driverCoords={trackingRide.driverCoords}
+          />
+
+          {trackingRide.manifest && trackingRide.manifest.permits.length > 0 && (
+            <div className="rounded-2xl bg-[#FAF9F6] p-3 text-xs space-y-1.5">
+              <div className="flex items-center justify-between font-bold text-[#0F2936]">
+                <span>Tourism Police Permit Manifest ({trackingRide.manifest.permits.length})</span>
+                <span className="text-[10px] text-[#146C53]">AES-256 Encrypted</span>
+              </div>
+              {trackingRide.manifest.permits.map((p) => (
+                <div key={p.id} className="flex justify-between text-[11px] text-[#5A6B75]">
+                  <span>
+                    {p.passengerFullName} ({p.nationality}) · #{p.passportHashPrefix}
+                  </span>
+                  <span className="font-semibold text-[#146C53]">{p.status}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -369,13 +596,23 @@ export default function MyBookingsPage() {
                   <strong>{formatMoney(b.baseFareCents, b.currency)}</strong>
                 </div>
                 <div className="flex justify-between text-[#146C53]">
-                  <span>30% Deposit (Paid):</span>
+                  <span>
+                    30% Deposit {b.depositPaidAt ? '(Paid ✓)' : '(Pending)'}:
+                  </span>
                   <strong>{formatMoney(b.depositAmountCents, b.currency)}</strong>
                 </div>
                 <div className="flex justify-between text-[#5A6B75]">
-                  <span>70% Remainder (on ride):</span>
+                  <span>
+                    70% Remainder {b.remainderPaidAt ? '(Settled ✓)' : '(on ride)'}:
+                  </span>
                   <strong>{formatMoney(b.remainderAmountCents, b.currency)}</strong>
                 </div>
+                {typeof b.refundAmountCents === 'number' && b.refundAmountCents > 0 && (
+                  <div className="flex justify-between text-[#0F2936]">
+                    <span>Refunded Amount:</span>
+                    <strong>{formatMoney(b.refundAmountCents, b.currency)}</strong>
+                  </div>
+                )}
               </div>
 
               {/* Assigned Chauffeur Info */}
@@ -394,7 +631,39 @@ export default function MyBookingsPage() {
               )}
 
               {/* Action Buttons */}
-              <div className="flex gap-2 pt-1">
+              <div className="flex flex-wrap gap-2 pt-1">
+                {b.status === 'PENDING_DEPOSIT' && (
+                  <button
+                    type="button"
+                    onClick={() => handleStartCheckout(b, 'DEPOSIT')}
+                    className="w-full rounded-2xl bg-[#146C53] py-2.5 text-xs font-bold text-white shadow-sm hover:bg-[#0f5440] transition"
+                  >
+                    💳 Pay 30% Deposit ({formatMoney(b.depositAmountCents, b.currency)})
+                  </button>
+                )}
+                {!b.remainderPaidAt &&
+                  [
+                    'DEPOSIT_PAID',
+                    'DRIVER_ASSIGNED',
+                    'DRIVER_EN_ROUTE',
+                    'DRIVER_ARRIVED',
+                    'IN_PROGRESS',
+                  ].includes(b.status) && (
+                    <button
+                      type="button"
+                      onClick={() => handleStartCheckout(b, 'REMAINDER')}
+                      className="w-full rounded-2xl bg-[#146C53] py-2.5 text-xs font-bold text-white shadow-sm hover:bg-[#0f5440] transition"
+                    >
+                      💳 Pay 70% Balance ({formatMoney(b.remainderAmountCents, b.currency)})
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => handleOpenLiveTracking(b)}
+                  className="rounded-2xl border border-[#D4DFE5] bg-[#F1F6F9] px-3.5 py-2.5 text-xs font-bold text-[#0F2936] hover:bg-[#E2EDF3] transition"
+                >
+                  🗺 Track
+                </button>
                 <button
                   type="button"
                   onClick={() => handleOpenChat(b)}
@@ -402,7 +671,7 @@ export default function MyBookingsPage() {
                 >
                   💬 {t('chat_with_concierge')}
                 </button>
-                {b.status !== 'CANCELLED' && b.status !== 'COMPLETED' && (
+                {!b.status.startsWith('CANCELLED') && b.status !== 'COMPLETED' && (
                   <button
                     type="button"
                     onClick={() => handleCancelBooking(b.id)}

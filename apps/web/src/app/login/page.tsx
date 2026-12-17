@@ -5,6 +5,13 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useTranslation } from '../../lib/i18n';
 import { apiClient } from '../../lib/api-client';
+import {
+  type AuthUserSession,
+  clearAuthSession,
+  getDefaultRouteForRole,
+  getStoredAuthUser,
+  saveAuthSession,
+} from '../../lib/auth-storage';
 
 type LoginRole = 'GUEST' | 'DRIVER' | 'HOTEL_CONCIERGE' | 'PLATFORM_ADMIN';
 
@@ -20,17 +27,10 @@ export default function UnifiedLoginPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [devCode, setDevCode] = useState<string | null>(null);
-  const [currentUser, setCurrentUser] = useState<{ email?: string; role?: string } | null>(null);
+  const [currentUser, setCurrentUser] = useState<AuthUserSession | null>(null);
 
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      const savedUser = localStorage.getItem('safaar_auth_user');
-      if (savedUser) {
-        try {
-          setCurrentUser(JSON.parse(savedUser));
-        } catch {}
-      }
-    }
+    setCurrentUser(getStoredAuthUser());
   }, []);
 
   const handleRoleChange = (newRole: LoginRole) => {
@@ -93,30 +93,18 @@ export default function UnifiedLoginPage() {
       });
 
       apiClient.setToken(res.accessToken);
-
-      const userProfile = {
+      const sessionUser = saveAuthSession(res.accessToken, {
+        ...res.user,
         userId: res.userId,
-        email: destination.trim(),
-        role: role,
-      };
+        email: res.user?.email ?? (channel === 'EMAIL' ? destination.trim() : null),
+        whatsappPhone:
+          res.user?.whatsappPhone ??
+          (channel === 'WHATSAPP' ? destination.trim() : null),
+      });
+      setCurrentUser(sessionUser);
 
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('safaar_auth_token', res.accessToken);
-        localStorage.setItem('safaar_auth_user', JSON.stringify(userProfile));
-        localStorage.setItem('safaar_auth_role', role);
-        window.dispatchEvent(new CustomEvent('safaar:auth_changed', { detail: userProfile }));
-      }
-
-      // Redirect according to user role
-      if (role === 'PLATFORM_ADMIN') {
-        router.push('/admin');
-      } else if (role === 'HOTEL_CONCIERGE') {
-        router.push('/concierge');
-      } else if (role === 'DRIVER') {
-        router.push('/driver');
-      } else {
-        router.push('/bookings');
-      }
+      // Route by verified server/JWT role (never trust unverified UI tab alone)
+      router.push(getDefaultRouteForRole(sessionUser.role));
     } catch (err: any) {
       setError(err?.message || (isRtl ? 'رمز التحقق غير صحيح أو منتهي' : 'Invalid or expired OTP code'));
     } finally {
@@ -151,12 +139,8 @@ export default function UnifiedLoginPage() {
   };
 
   const handleSignOut = () => {
-    if (typeof window !== 'undefined') {
-      localStorage.removeItem('safaar_auth_token');
-      localStorage.removeItem('safaar_auth_user');
-      localStorage.removeItem('safaar_auth_role');
-      window.dispatchEvent(new CustomEvent('safaar:auth_changed', { detail: null }));
-    }
+    apiClient.setToken(null);
+    clearAuthSession();
     setCurrentUser(null);
     setStep('DESTINATION');
     setOtpCode('');

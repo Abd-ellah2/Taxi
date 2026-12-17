@@ -7,6 +7,11 @@ import {
   type GateMonitorRideApiItem,
 } from '../../lib/api-client';
 import {
+  getStoredAuthToken,
+  getStoredAuthUser,
+  saveAuthSession,
+} from '../../lib/auth-storage';
+import {
   type GeoCoords,
   type PaymentMethod,
   type SupportedCurrency,
@@ -148,7 +153,19 @@ export default function HotelConciergePage() {
     hotelCommissionCents: number;
     netPayableByHotelCents: number;
     currency: SupportedCurrency;
+    status?: string;
   } | null>(null);
+  const [invoiceHistory, setInvoiceHistory] = useState<
+    Array<{
+      id: string;
+      invoiceNumber: string;
+      currency: SupportedCurrency;
+      grossRoomFolioCents: number;
+      hotelCommissionCents: number;
+      netPayableByHotelCents: number;
+      status: string;
+    }>
+  >([]);
 
   const loadLiveHotel = useCallback(async () => {
     try {
@@ -156,9 +173,18 @@ export default function HotelConciergePage() {
       setHotelId(h.hotelId);
       setHotelName(h.hotelName);
       if (staffToken) {
-        const monitor = await apiClient.getGateMonitor(staffToken, h.hotelId);
-        if (monitor.rides.length > 0) {
-          setGateRides(monitor.rides.map(mapGateRide));
+        const [monitor, invRes] = await Promise.allSettled([
+          apiClient.getGateMonitor(staffToken, h.hotelId),
+          apiClient.listHotelInvoices(staffToken, h.hotelId),
+        ]);
+        if (monitor.status === 'fulfilled' && monitor.value.rides.length > 0) {
+          setGateRides(monitor.value.rides.map(mapGateRide));
+        }
+        if (invRes.status === 'fulfilled') {
+          setInvoiceHistory(invRes.value.invoices);
+          if (invRes.value.invoices[0] && !invoiceResult) {
+            setInvoiceResult(invRes.value.invoices[0]);
+          }
         }
       }
     } catch {
@@ -167,11 +193,23 @@ export default function HotelConciergePage() {
   }, [staffToken]);
 
   useEffect(() => {
-    const saved =
-      typeof window !== 'undefined'
-        ? window.localStorage.getItem('redsea_concierge_token')
-        : null;
-    if (saved) setStaffToken(saved);
+    const syncConciergeAuth = () => {
+      const saved = getStoredAuthToken();
+      const user = getStoredAuthUser();
+      if (
+        saved &&
+        user &&
+        ['HOTEL_CONCIERGE', 'HOTEL_FINANCE', 'PLATFORM_ADMIN'].includes(user.role)
+      ) {
+        setStaffToken(saved);
+      } else {
+        setStaffToken(null);
+      }
+    };
+
+    syncConciergeAuth();
+    window.addEventListener('safaar:auth_changed', syncConciergeAuth);
+    return () => window.removeEventListener('safaar:auth_changed', syncConciergeAuth);
   }, []);
 
   useEffect(() => {
@@ -244,8 +282,23 @@ export default function HotelConciergePage() {
         destination: staffEmail.trim(),
         code: otpCode.trim(),
       });
+      apiClient.setToken(verified.accessToken);
+      const savedUser = saveAuthSession(verified.accessToken, {
+        ...verified.user,
+        userId: verified.userId,
+        email: verified.user?.email ?? (staffEmail.includes('@') ? staffEmail.trim() : null),
+      });
+      if (
+        !['HOTEL_CONCIERGE', 'HOTEL_FINANCE', 'PLATFORM_ADMIN'].includes(
+          savedUser.role
+        )
+      ) {
+        setErrorBanner(
+          `Account role is ${savedUser.role}. Hotel Concierge authorization required.`
+        );
+        return;
+      }
       setStaffToken(verified.accessToken);
-      window.localStorage.setItem('redsea_concierge_token', verified.accessToken);
       setOtpPreview(null);
     } catch (err) {
       setErrorBanner((err as Error).message);
@@ -340,9 +393,35 @@ export default function HotelConciergePage() {
         now.getUTCMonth()
       );
       setInvoiceResult(inv);
+      const list = await apiClient.listHotelInvoices(staffToken, hotelId);
+      setInvoiceHistory(list.invoices);
     } catch (err) {
       setErrorBanner((err as Error).message);
     }
+  };
+
+  const handleExportInvoicesCsv = () => {
+    const rows = invoiceHistory.length > 0
+      ? invoiceHistory
+      : invoiceResult
+      ? [invoiceResult]
+      : [];
+    if (rows.length === 0) return;
+
+    const header = 'Invoice Number,Currency,Gross Room Folio,Hotel Commission,Net Payable,Status\n';
+    const csvBody = rows
+      .map(
+        (inv) =>
+          `${inv.invoiceNumber},${inv.currency},${(inv.grossRoomFolioCents / 100).toFixed(2)},${(inv.hotelCommissionCents / 100).toFixed(2)},${(inv.netPayableByHotelCents / 100).toFixed(2)},${inv.status ?? 'ISSUED'}`
+      )
+      .join('\n');
+    const blob = new Blob([header + csvBody], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `safaar-hotel-invoices-${hotelName.replace(/\s+/g, '-').toLowerCase()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -469,13 +548,24 @@ export default function HotelConciergePage() {
                 : 'Net Room Folio − 12% Hotel Commission'}
             </div>
           </div>
-          <button
-            type="button"
-            onClick={handleGenerateInvoice}
-            className="rounded-xl border border-[#E2DDD2] bg-[#FAF9F6] px-3 py-1.5 text-[11px] font-semibold text-[#0F2936]"
-          >
-            Generate Invoice
-          </button>
+          <div className="flex items-center gap-1.5">
+            {(invoiceHistory.length > 0 || invoiceResult) && (
+              <button
+                type="button"
+                onClick={handleExportInvoicesCsv}
+                className="rounded-xl border border-[#D4E9DF] bg-[#EDF7F3] px-2.5 py-1.5 text-[11px] font-semibold text-[#146C53]"
+              >
+                CSV
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleGenerateInvoice}
+              className="rounded-xl border border-[#E2DDD2] bg-[#FAF9F6] px-3 py-1.5 text-[11px] font-semibold text-[#0F2936]"
+            >
+              Generate Invoice
+            </button>
+          </div>
         </section>
 
         {/* 3-Click Dispatch Card */}

@@ -19,14 +19,23 @@ import {
   createSocketAuthMiddleware,
   requireRoles,
 } from './middleware/auth.middleware';
+import {
+  canAccessChatChannel,
+  canAccessRide,
+  canCancelRide,
+  canManageDepositOrBooking,
+  isPrivilegedOpsRole,
+  verifyWebhookSecret,
+} from './middleware/access-control';
 import { ExchangeRateService } from './services/fx.service';
 import { GeofencePricingService } from './services/geofence-pricing.service';
 import { BiddingEngineService } from './services/bidding.service';
 import { ShuttleService } from './services/shuttle.service';
 import { FlightAndSosService } from './services/flight-sos.service';
 import { ConciergeService } from './services/concierge.service';
-import { ChatTranslationService } from './services/chat-translation.service';
+import { ChatTranslationService, createConfiguredTranslationService } from './services/chat-translation.service';
 import { StripePaymentService } from './services/stripe-payment.service';
+import { NotificationService } from './services/notification.service';
 import { RideLifecycleService } from './services/ride.service';
 import { BookingService } from './services/booking.service';
 import { ChatService } from './services/chat.service';
@@ -86,13 +95,27 @@ export async function createAppServer() {
   });
   const redis = new Redis(REDIS_URL);
 
+  const allowedOrigins = (process.env.CORS_ORIGINS ?? '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+  const corsOriginConfig: cors.CorsOptions['origin'] =
+    allowedOrigins.length > 0
+      ? allowedOrigins
+      : process.env.NODE_ENV === 'production'
+      ? false
+      : true;
+
   const app = express();
   app.use(helmet());
-  app.use(cors());
+  app.use(cors({ origin: corsOriginConfig, credentials: true }));
 
   const httpServer = http.createServer(app);
   const io = new SocketIoServer(httpServer, {
-    cors: { origin: '*', methods: ['GET', 'POST'] },
+    cors: {
+      origin: allowedOrigins.length > 0 ? allowedOrigins : '*',
+      methods: ['GET', 'POST'],
+    },
   });
 
   // Wire domain services
@@ -110,7 +133,13 @@ export async function createAppServer() {
   const shuttleService = new ShuttleService(prisma);
   const flightSosService = new FlightAndSosService(prisma, redis, io);
   const conciergeService = new ConciergeService(prisma, pricingService);
-  const chatService = new ChatTranslationService();
+  const chatService = createConfiguredTranslationService(process.env);
+  const notificationService = new NotificationService({
+    resendApiKey: process.env.RESEND_API_KEY,
+    resendFromEmail: process.env.RESEND_FROM_EMAIL,
+    whatsappToken: process.env.WHATSAPP_CLOUD_TOKEN,
+    whatsappPhoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID,
+  });
   const stripeService = new StripePaymentService(
     prisma,
     STRIPE_SECRET_KEY,
@@ -137,7 +166,8 @@ export async function createAppServer() {
   const bookingService = new BookingService(
     prisma,
     pricingService,
-    stripeService
+    stripeService,
+    notificationService
   );
 
   const requireAuth = createRequireAuth(authService);
@@ -163,17 +193,74 @@ export async function createAppServer() {
 
   app.use(express.json({ limit: '6mb' }));
 
+  const authorizeRideSocketAccess = async (
+    rideId: string,
+    socketAuth: {
+      userId: string;
+      role: string;
+      driverId?: string;
+      hotelId?: string;
+    }
+  ): Promise<boolean> => {
+    if (isPrivilegedOpsRole(socketAuth.role as any)) return true;
+    const ride = await prisma.ride.findUnique({
+      where: { id: rideId },
+      select: { guestId: true, driverId: true, hotelId: true },
+    });
+    if (!ride) return false;
+    return canAccessRide(ride, {
+      sub: socketAuth.userId,
+      role: socketAuth.role as any,
+      driverId: socketAuth.driverId,
+      hotelId: socketAuth.hotelId,
+      currency: 'USD',
+    });
+  };
+
   // Socket.io JWT authentication + Bidding + Bilingual Chat
   io.use(createSocketAuthMiddleware(authService));
-  const biddingGateway = new BiddingRealtimeGateway(io, biddingEngine);
+  const biddingGateway = new BiddingRealtimeGateway(
+    io,
+    biddingEngine,
+    authorizeRideSocketAccess
+  );
   biddingGateway.registerHandlers();
 
   io.on('connection', (socket) => {
-    socket.on('chat:join', (channelId: string) => {
-      socket.join(`chat:${channelId}`);
+    const socketAuth = socket.data as {
+      userId: string;
+      role: string;
+      driverId?: string;
+      hotelId?: string;
+    };
+
+    socket.on('chat:join', async (channelId: string) => {
+      if (!channelId) return;
+      const channel = await prisma.chatChannel.findUnique({
+        where: { id: channelId },
+        include: { ride: { select: { hotelId: true } } },
+      });
+      if (
+        !channel ||
+        !canAccessChatChannel(channel, {
+          sub: socketAuth.userId,
+          role: socketAuth.role as any,
+          driverId: socketAuth.driverId,
+          hotelId: socketAuth.hotelId,
+          currency: 'USD',
+        })
+      ) {
+        socket.emit('chat:error', { channelId, error: 'Forbidden for channel.' });
+        return;
+      }
+      await socket.join(`chat:${channelId}`);
     });
 
     socket.on('admin:join_monitor', () => {
+      if (!isPrivilegedOpsRole(socketAuth.role as any)) {
+        socket.emit('admin:error', { error: 'Forbidden: Ops role required.' });
+        return;
+      }
       socket.join('admin:chat_monitor');
     });
 
@@ -187,6 +274,12 @@ export async function createAppServer() {
         targetLanguage: 'EN' | 'DE' | 'RU' | 'IT' | 'FR' | 'AR';
         textOrPhraseKey: string;
       }) => {
+        if (!payload?.rideId) return;
+        const allowed = await authorizeRideSocketAccess(
+          payload.rideId,
+          socketAuth
+        );
+        if (!allowed) return;
         const translated = await chatService.translateMessage(payload);
         io.to(`ride:${payload.rideId}`).emit('ride:chat_message', translated);
       }
@@ -252,6 +345,19 @@ export async function createAppServer() {
       res.status(401).json({ error: (err as Error).message });
     }
   });
+
+  app.get(
+    '/v1/auth/me',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const user = await authService.getUserProfile(req.auth!);
+        res.json({ user });
+      } catch (err) {
+        res.status(404).json({ error: (err as Error).message });
+      }
+    }
+  );
 
   app.get('/v1/fx/:from/:to', async (req: Request, res: Response) => {
     try {
@@ -360,12 +466,7 @@ export async function createAppServer() {
           res.status(404).json({ error: 'Ride not found.' });
           return;
         }
-        const canAccess =
-          ride.guestId === req.auth!.sub ||
-          ride.driverId === req.auth!.driverId ||
-          (ride.hotelId && ride.hotelId === req.auth!.hotelId) ||
-          req.auth!.role === 'PLATFORM_ADMIN';
-        if (!canAccess) {
+        if (!canAccessRide(ride, req.auth!)) {
           res.status(403).json({ error: 'Forbidden.' });
           return;
         }
@@ -438,14 +539,18 @@ export async function createAppServer() {
   app.post(
     '/v1/rides/:rideId/payment-intent',
     requireAuth,
-    requireRoles('GUEST', 'HOTEL_CONCIERGE'),
+    requireRoles('GUEST', 'HOTEL_CONCIERGE', 'PLATFORM_ADMIN', 'DISPATCHER'),
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const ride = await prisma.ride.findUnique({
           where: { id: String(req.params.rideId) },
         });
-        if (!ride || ride.guestId !== req.auth!.sub) {
+        if (!ride) {
           res.status(404).json({ error: 'Ride not found.' });
+          return;
+        }
+        if (!canManageDepositOrBooking(ride, req.auth!)) {
+          res.status(403).json({ error: 'Forbidden.' });
           return;
         }
         const amountCents =
@@ -486,10 +591,140 @@ export async function createAppServer() {
     }
   );
 
+  app.get(
+    '/v1/rides/:rideId/location',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const rideId = String(req.params.rideId);
+        const rideRows = await prisma.$queryRaw<
+          Array<{
+            guest_id: string;
+            driver_id: string | null;
+            hotel_id: string | null;
+            pickup_lat: number;
+            pickup_lng: number;
+            dropoff_lat: number;
+            dropoff_lng: number;
+            driver_lat: number | null;
+            driver_lng: number | null;
+            location_updated_at: Date | null;
+          }>
+        >`
+          SELECT
+            r.guest_id::text,
+            r.driver_id::text,
+            r.hotel_id::text,
+            ST_Y(r.pickup_point) AS pickup_lat,
+            ST_X(r.pickup_point) AS pickup_lng,
+            ST_Y(r.dropoff_point) AS dropoff_lat,
+            ST_X(r.dropoff_point) AS dropoff_lng,
+            CASE WHEN d.current_location IS NOT NULL THEN ST_Y(d.current_location) ELSE NULL END AS driver_lat,
+            CASE WHEN d.current_location IS NOT NULL THEN ST_X(d.current_location) ELSE NULL END AS driver_lng,
+            d.location_updated_at
+          FROM rides r
+          LEFT JOIN drivers d ON d.id = r.driver_id
+          WHERE r.id = ${rideId}::uuid
+          LIMIT 1;
+        `;
+        if (!rideRows.length) {
+          res.status(404).json({ error: 'Ride not found.' });
+          return;
+        }
+        const row = rideRows[0];
+        if (
+          !canAccessRide(
+            {
+              guestId: row.guest_id,
+              driverId: row.driver_id,
+              hotelId: row.hotel_id,
+            },
+            req.auth!
+          )
+        ) {
+          res.status(403).json({ error: 'Forbidden.' });
+          return;
+        }
+        res.json({
+          pickupCoords: { lat: row.pickup_lat, lng: row.pickup_lng },
+          dropoffCoords: { lat: row.dropoff_lat, lng: row.dropoff_lng },
+          driverLocation:
+            row.driver_lat !== null && row.driver_lng !== null
+              ? {
+                  lat: row.driver_lat,
+                  lng: row.driver_lng,
+                  updatedAt: row.location_updated_at?.toISOString() ?? null,
+                }
+              : null,
+        });
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  app.get(
+    '/v1/rides/:rideId/permits/manifest',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const rideId = String(req.params.rideId);
+        const ride = await prisma.ride.findUnique({
+          where: { id: rideId },
+          include: {
+            driver: { select: { tourismLicenseNumber: true, user: { select: { fullName: true } } } },
+            vehicle: { select: { make: true, model: true, plateNumber: true } },
+            checkpointPermits: {
+              select: {
+                id: true,
+                highwayCorridor: true,
+                passengerFullName: true,
+                nationality: true,
+                passportNumberHash: true,
+                status: true,
+                purgeScheduledAt: true,
+                createdAt: true,
+              },
+              orderBy: { createdAt: 'asc' },
+            },
+          },
+        });
+        if (!ride) {
+          res.status(404).json({ error: 'Ride not found.' });
+          return;
+        }
+        if (!canAccessRide(ride, req.auth!)) {
+          res.status(403).json({ error: 'Forbidden.' });
+          return;
+        }
+        res.json({
+          bookingRef: ride.bookingRef,
+          pickupAddress: ride.pickupAddress,
+          dropoffAddress: ride.dropoffAddress,
+          scheduledPickupAt: ride.scheduledPickupAt,
+          driverName: ride.driver?.user.fullName ?? null,
+          tourismLicenseNumber: ride.driver?.tourismLicenseNumber ?? null,
+          vehiclePlate: ride.vehicle?.plateNumber ?? null,
+          permits: ride.checkpointPermits.map((p) => ({
+            id: p.id,
+            highwayCorridor: p.highwayCorridor,
+            passengerFullName: p.passengerFullName,
+            nationality: p.nationality,
+            passportHashPrefix: p.passportNumberHash.slice(0, 12),
+            status: p.status,
+            purgeScheduledAt: p.purgeScheduledAt,
+          })),
+        });
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
+
   app.post(
     '/v1/rides/:rideId/permits',
     requireAuth,
-    requireRoles('GUEST', 'HOTEL_CONCIERGE'),
+    requireRoles('GUEST', 'HOTEL_CONCIERGE', 'PLATFORM_ADMIN', 'DISPATCHER'),
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const {
@@ -508,10 +743,21 @@ export async function createAppServer() {
 
         const ride = await prisma.ride.findUnique({
           where: { id: String(req.params.rideId) },
-          select: { id: true, estimatedDurationMin: true, createdAt: true },
+          select: {
+            id: true,
+            guestId: true,
+            driverId: true,
+            hotelId: true,
+            estimatedDurationMin: true,
+            createdAt: true,
+          },
         });
         if (!ride) {
           res.status(404).json({ error: 'Ride not found.' });
+          return;
+        }
+        if (!canManageDepositOrBooking(ride, req.auth!)) {
+          res.status(403).json({ error: 'Forbidden.' });
           return;
         }
 
@@ -613,18 +859,52 @@ export async function createAppServer() {
     }
   );
 
+  app.get(
+    '/v1/concierge/hotels/:hotelId/invoices',
+    requireAuth,
+    requireRoles('HOTEL_CONCIERGE', 'HOTEL_FINANCE', 'PLATFORM_ADMIN'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const hotelId = String(req.params.hotelId);
+        if (
+          req.auth!.role !== 'PLATFORM_ADMIN' &&
+          req.auth!.hotelId !== hotelId
+        ) {
+          res.status(403).json({ error: 'Forbidden for another hotel.' });
+          return;
+        }
+        const invoices = await prisma.hotelInvoice.findMany({
+          where: { hotelId },
+          orderBy: { billingPeriodStart: 'desc' },
+          take: 24,
+        });
+        res.json({ invoices });
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
+
   app.post(
     '/v1/concierge/hotels/:hotelId/invoices',
     requireAuth,
     requireRoles('HOTEL_FINANCE', 'PLATFORM_ADMIN'),
-    async (req: Request, res: Response) => {
+    async (req: AuthenticatedRequest, res: Response) => {
       try {
+        const hotelId = String(req.params.hotelId);
+        if (
+          req.auth!.role !== 'PLATFORM_ADMIN' &&
+          req.auth!.hotelId !== hotelId
+        ) {
+          res.status(403).json({ error: 'Forbidden for another hotel.' });
+          return;
+        }
         const { year, monthZeroIndexed } = req.body as {
           year: number;
           monthZeroIndexed: number;
         };
         const invoice = await conciergeService.generateMonthlyInvoice(
-          String(req.params.hotelId),
+          hotelId,
           year,
           monthZeroIndexed
         );
@@ -674,6 +954,116 @@ export async function createAppServer() {
     }
   );
 
+  app.get(
+    '/v1/driver/me',
+    requireAuth,
+    requireRoles('DRIVER', 'PLATFORM_ADMIN'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        if (!req.auth!.driverId) {
+          res.status(404).json({ error: 'Driver profile not found for this user.' });
+          return;
+        }
+        const [driver, ledger, activeRides] = await Promise.all([
+          prisma.driver.findUnique({
+            where: { id: req.auth!.driverId },
+            include: {
+              user: { select: { fullName: true, email: true, whatsappPhone: true } },
+              vehicles: { where: { isActive: true } },
+            },
+          }),
+          prisma.walletLedger.findMany({
+            where: { driverId: req.auth!.driverId },
+            orderBy: { createdAt: 'desc' },
+            take: 20,
+          }),
+          prisma.ride.findMany({
+            where: {
+              driverId: req.auth!.driverId,
+              status: {
+                in: [
+                  'DRIVER_ASSIGNED',
+                  'DRIVER_EN_ROUTE',
+                  'DRIVER_ARRIVED',
+                  'IN_PROGRESS',
+                  'SOS_ACTIVE',
+                ],
+              },
+            },
+            include: {
+              guest: { select: { fullName: true } },
+              chatChannels: { select: { id: true, channelType: true } },
+            },
+            orderBy: { scheduledPickupAt: 'asc' },
+          }),
+        ]);
+        if (!driver) {
+          res.status(404).json({ error: 'Driver not found.' });
+          return;
+        }
+        res.json({ driver, ledger, activeRides });
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  app.post(
+    '/v1/driver/rides/:rideId/status',
+    requireAuth,
+    requireRoles('DRIVER'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        if (!req.auth!.driverId) {
+          res.status(403).json({ error: 'Driver profile required.' });
+          return;
+        }
+        const rideId = String(req.params.rideId);
+        const { status } = req.body as {
+          status: 'DRIVER_EN_ROUTE' | 'DRIVER_ARRIVED' | 'IN_PROGRESS' | 'COMPLETED';
+        };
+        if (
+          !['DRIVER_EN_ROUTE', 'DRIVER_ARRIVED', 'IN_PROGRESS', 'COMPLETED'].includes(
+            status
+          )
+        ) {
+          res.status(400).json({ error: 'Invalid status transition.' });
+          return;
+        }
+
+        const existing = await prisma.ride.findUnique({
+          where: { id: rideId },
+          select: { id: true, driverId: true, hotelId: true },
+        });
+        if (!existing || existing.driverId !== req.auth!.driverId) {
+          res.status(403).json({ error: 'Forbidden: Not assigned to this ride.' });
+          return;
+        }
+
+        const updated =
+          status === 'COMPLETED'
+            ? await rideService.completeRide(rideId, req.auth!.driverId)
+            : await prisma.ride.update({
+                where: { id: rideId },
+                data: {
+                  status,
+                  ...(status === 'DRIVER_ARRIVED' ? { driverArrivedAt: new Date() } : {}),
+                  ...(status === 'IN_PROGRESS' ? { startedAt: new Date() } : {}),
+                },
+              });
+
+        const evtPayload = { rideId, status, updatedAt: new Date().toISOString() };
+        io.to(`ride:${rideId}`).emit('ride:status_updated', evtPayload);
+        if (existing.hotelId) {
+          io.to(`hotel:${existing.hotelId}`).emit('ride:status_updated', evtPayload);
+        }
+        res.json(updated);
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
+
   // --------------------------------------------------------------------------
   // Offline Desert Highway Telemetry Sync & SOS / Flight Webhooks
   // --------------------------------------------------------------------------
@@ -693,6 +1083,45 @@ export async function createAppServer() {
           driverId,
           payload.events
         );
+
+        const sorted = [...payload.events].sort(
+          (a, b) => a.seqNumber - b.seqNumber
+        );
+        const newest = sorted[sorted.length - 1];
+        if (newest) {
+          await redis
+            .geoadd('drivers:geo:online', newest.lng, newest.lat, driverId)
+            .catch(() => undefined);
+
+          if (newest.rideId) {
+            const locEvent = {
+              rideId: newest.rideId,
+              driverId,
+              lat: newest.lat,
+              lng: newest.lng,
+              speedKmh: newest.speedKmh ?? null,
+              headingDeg: newest.headingDeg ?? null,
+              recordedAtIso: newest.recordedAtIso,
+            };
+            io.to(`ride:${newest.rideId}`).emit(
+              'driver:location_updated',
+              locEvent
+            );
+            const rideMeta = await prisma.ride
+              .findUnique({
+                where: { id: newest.rideId },
+                select: { hotelId: true },
+              })
+              .catch(() => null);
+            if (rideMeta?.hotelId) {
+              io.to(`hotel:${rideMeta.hotelId}`).emit(
+                'driver:location_updated',
+                locEvent
+              );
+            }
+          }
+        }
+
         res.json(result);
       } catch (err) {
         res.status(400).json({ error: (err as Error).message });
@@ -705,9 +1134,22 @@ export async function createAppServer() {
     requireAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
+        const rideId = String(req.params.rideId);
+        const ride = await prisma.ride.findUnique({
+          where: { id: rideId },
+          select: { guestId: true, driverId: true, hotelId: true },
+        });
+        if (!ride) {
+          res.status(404).json({ error: 'Ride not found.' });
+          return;
+        }
+        if (!canAccessRide(ride, req.auth!)) {
+          res.status(403).json({ error: 'Forbidden.' });
+          return;
+        }
         const payload = parseBody(SosTriggerSchema, req.body);
         const sos = await flightSosService.triggerSos({
-          rideId: String(req.params.rideId),
+          rideId,
           triggeredByUserId: req.auth!.sub,
           driverId: req.auth!.driverId,
           location: payload.location,
@@ -721,6 +1163,15 @@ export async function createAppServer() {
 
   app.post('/v1/flights/webhook', async (req: Request, res: Response) => {
     try {
+      const okSecret = verifyWebhookSecret(
+        req.headers['x-flight-webhook-secret'],
+        process.env.FLIGHT_WEBHOOK_SECRET,
+        process.env.NODE_ENV
+      );
+      if (!okSecret) {
+        res.status(401).json({ error: 'Invalid flight webhook signature.' });
+        return;
+      }
       const payload = parseBody(FlightWebhookSchema, req.body);
       const updated = await flightSosService.handleFlightUpdate(payload);
       res.json(updated);
@@ -819,6 +1270,10 @@ export async function createAppServer() {
           res.status(404).json({ error: 'Booking not found.' });
           return;
         }
+        if (!canManageDepositOrBooking(ride, req.auth!)) {
+          res.status(403).json({ error: 'Forbidden.' });
+          return;
+        }
         const depositAmountCents =
           ride.depositAmountCents ?? Math.round(ride.baseFareCents * 0.3);
         const idempotencyKey = `dep_${ride.id}_${depositAmountCents}`;
@@ -830,6 +1285,7 @@ export async function createAppServer() {
           currency: ride.currency as 'USD' | 'EUR',
           idempotencyKey,
           bookingRef: `${ride.bookingRef}-DEP`,
+          paymentStage: 'DEPOSIT',
         });
 
         res.json({
@@ -843,10 +1299,95 @@ export async function createAppServer() {
   );
 
   app.post(
+    '/v1/bookings/:rideId/remainder/intent',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const ride = await prisma.ride.findUnique({
+          where: { id: String(req.params.rideId) },
+        });
+        if (!ride) {
+          res.status(404).json({ error: 'Booking not found.' });
+          return;
+        }
+        if (!canManageDepositOrBooking(ride, req.auth!)) {
+          res.status(403).json({ error: 'Forbidden.' });
+          return;
+        }
+        const remainderAmountCents =
+          ride.remainderAmountCents ??
+          Math.max(
+            100,
+            (ride.agreedFareCents ?? ride.baseFareCents) -
+              (ride.depositAmountCents ?? 0)
+          );
+        const idempotencyKey = `rem_${ride.id}_${remainderAmountCents}`;
+        const intent = await stripeService.createRidePaymentIntent({
+          rideId: ride.id,
+          userId: req.auth!.sub,
+          amountCents: remainderAmountCents,
+          currency: ride.currency as 'USD' | 'EUR',
+          idempotencyKey,
+          bookingRef: `${ride.bookingRef}-REM`,
+          paymentStage: 'REMAINDER',
+        });
+        res.json({
+          ...intent,
+          remainderAmountCents,
+        });
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  app.post(
+    '/v1/bookings/:rideId/remainder/settle',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const ride = await prisma.ride.findUnique({
+          where: { id: String(req.params.rideId) },
+          select: { guestId: true, driverId: true, hotelId: true },
+        });
+        if (!ride) {
+          res.status(404).json({ error: 'Booking not found.' });
+          return;
+        }
+        if (!canCancelRide(ride, req.auth!)) {
+          res.status(403).json({ error: 'Forbidden.' });
+          return;
+        }
+        const payload = parseBody(SettleRemainderSchema, req.body);
+        const settled = await bookingService.settleRemainder({
+          rideId: String(req.params.rideId),
+          paymentMethod: payload.paymentMethod,
+          remainderStripeIntentId: payload.remainderStripeIntentId,
+        });
+        res.json(settled);
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  app.post(
     '/v1/bookings/:rideId/deposit/confirm',
     requireAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
+        const ride = await prisma.ride.findUnique({
+          where: { id: String(req.params.rideId) },
+          select: { guestId: true, driverId: true, hotelId: true },
+        });
+        if (!ride) {
+          res.status(404).json({ error: 'Booking not found.' });
+          return;
+        }
+        if (!canManageDepositOrBooking(ride, req.auth!)) {
+          res.status(403).json({ error: 'Forbidden.' });
+          return;
+        }
         const payload = parseBody(ConfirmDepositSchema, req.body);
         const updated = await bookingService.confirmDeposit({
           rideId: String(req.params.rideId),
@@ -865,6 +1406,18 @@ export async function createAppServer() {
     requireAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
+        const ride = await prisma.ride.findUnique({
+          where: { id: String(req.params.rideId) },
+          select: { guestId: true, driverId: true, hotelId: true },
+        });
+        if (!ride) {
+          res.status(404).json({ error: 'Booking not found.' });
+          return;
+        }
+        if (!canCancelRide(ride, req.auth!)) {
+          res.status(403).json({ error: 'Forbidden.' });
+          return;
+        }
         const payload = parseBody(CancelBookingSchema, req.body);
         const cancelled = await bookingService.cancelBooking({
           rideId: String(req.params.rideId),
@@ -883,13 +1436,22 @@ export async function createAppServer() {
     requireAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
+        const ownershipFilters: Array<Record<string, unknown>> = [
+          { guestId: req.auth!.sub },
+        ];
+        if (req.auth!.driverId) {
+          ownershipFilters.push({ driverId: req.auth!.driverId });
+        }
+        if (
+          req.auth!.hotelId &&
+          (req.auth!.role === 'HOTEL_CONCIERGE' ||
+            req.auth!.role === 'HOTEL_FINANCE')
+        ) {
+          ownershipFilters.push({ hotelId: req.auth!.hotelId });
+        }
+
         const rides = await prisma.ride.findMany({
-          where: {
-            OR: [
-              { guestId: req.auth!.sub },
-              { driverId: req.auth!.driverId },
-            ],
-          },
+          where: { OR: ownershipFilters },
           include: {
             chatChannels: { select: { id: true, channelType: true, isActive: true } },
             driver: {
@@ -920,9 +1482,20 @@ export async function createAppServer() {
     requireAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
-        const channels = await chatMonitoredService.listRideChannels(
-          String(req.params.rideId)
-        );
+        const rideId = String(req.params.rideId);
+        const ride = await prisma.ride.findUnique({
+          where: { id: rideId },
+          select: { guestId: true, driverId: true, hotelId: true },
+        });
+        if (!ride) {
+          res.status(404).json({ error: 'Ride not found.' });
+          return;
+        }
+        if (!canAccessRide(ride, req.auth!)) {
+          res.status(403).json({ error: 'Forbidden.' });
+          return;
+        }
+        const channels = await chatMonitoredService.listRideChannels(rideId);
         res.json({ channels });
       } catch (err) {
         res.status(400).json({ error: (err as Error).message });
@@ -935,9 +1508,22 @@ export async function createAppServer() {
     requireAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
+        const channelId = String(req.params.channelId);
+        const channel = await prisma.chatChannel.findUnique({
+          where: { id: channelId },
+          include: { ride: { select: { hotelId: true } } },
+        });
+        if (!channel) {
+          res.status(404).json({ error: 'Chat channel not found.' });
+          return;
+        }
+        if (!canAccessChatChannel(channel, req.auth!)) {
+          res.status(403).json({ error: 'Forbidden.' });
+          return;
+        }
         const limit = Number(req.query.limit ?? 50);
         const messages = await chatMonitoredService.listMessages(
-          String(req.params.channelId),
+          channelId,
           limit
         );
         res.json({ messages });
@@ -952,9 +1538,22 @@ export async function createAppServer() {
     requireAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
+        const channelId = String(req.params.channelId);
+        const channel = await prisma.chatChannel.findUnique({
+          where: { id: channelId },
+          include: { ride: { select: { hotelId: true } } },
+        });
+        if (!channel) {
+          res.status(404).json({ error: 'Chat channel not found.' });
+          return;
+        }
+        if (!canAccessChatChannel(channel, req.auth!)) {
+          res.status(403).json({ error: 'Forbidden.' });
+          return;
+        }
         const payload = parseBody(SendChatMessageSchema, req.body);
         const message = await chatMonitoredService.sendMessage({
-          channelId: String(req.params.channelId),
+          channelId,
           senderId: req.auth!.sub,
           senderRole: req.auth!.role as any,
           messageText: payload.messageText,
@@ -973,10 +1572,20 @@ export async function createAppServer() {
     requireAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
-        await chatMonitoredService.markRead(
-          String(req.params.channelId),
-          req.auth!.sub
-        );
+        const channelId = String(req.params.channelId);
+        const channel = await prisma.chatChannel.findUnique({
+          where: { id: channelId },
+          include: { ride: { select: { hotelId: true } } },
+        });
+        if (!channel) {
+          res.status(404).json({ error: 'Chat channel not found.' });
+          return;
+        }
+        if (!canAccessChatChannel(channel, req.auth!)) {
+          res.status(403).json({ error: 'Forbidden.' });
+          return;
+        }
+        await chatMonitoredService.markRead(channelId, req.auth!.sub);
         res.json({ ok: true });
       } catch (err) {
         res.status(400).json({ error: (err as Error).message });
@@ -1202,7 +1811,7 @@ export async function createAppServer() {
   app.post(
     '/v1/admin/drivers/:driverId/verify',
     requireAuth,
-    requireRoles('PLATFORM_ADMIN', 'HOTEL_CONCIERGE'),
+    requireRoles('PLATFORM_ADMIN'),
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const { status } = req.body as { status: string };
@@ -1211,6 +1820,173 @@ export async function createAppServer() {
           data: { verificationStatus: status as any },
         });
         res.json(updated);
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  app.get(
+    '/v1/admin/sos',
+    requireAuth,
+    requireRoles('PLATFORM_ADMIN', 'DISPATCHER', 'HOTEL_CONCIERGE'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const rows = await prisma.$queryRaw<
+          Array<{
+            id: string;
+            ride_id: string;
+            booking_ref: string;
+            status: string;
+            hotel_name: string | null;
+            security_hotline: string | null;
+            lat: number;
+            lng: number;
+            nearby_rescue_drivers: number;
+            resolution_notes: string | null;
+            triggered_at: Date;
+            resolved_at: Date | null;
+          }>
+        >`
+          SELECT
+            s.id::text,
+            s.ride_id::text,
+            r.booking_ref,
+            s.status::text,
+            h.name AS hotel_name,
+            h.security_hotline,
+            ST_Y(s.location) AS lat,
+            ST_X(s.location) AS lng,
+            s.nearby_rescue_drivers,
+            s.resolution_notes,
+            s.triggered_at,
+            s.resolved_at
+          FROM sos_incidents s
+          INNER JOIN rides r ON r.id = s.ride_id
+          LEFT JOIN hotels h ON h.id = r.hotel_id
+          WHERE (${req.auth!.role === 'PLATFORM_ADMIN' || req.auth!.role === 'DISPATCHER'} OR r.hotel_id = ${req.auth!.hotelId ?? null}::uuid)
+          ORDER BY s.triggered_at DESC
+          LIMIT 50;
+        `;
+        res.json({ incidents: rows });
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  app.post(
+    '/v1/admin/sos/:incidentId/status',
+    requireAuth,
+    requireRoles('PLATFORM_ADMIN', 'DISPATCHER'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const { status, resolutionNotes } = req.body as {
+          status: 'ACKNOWLEDGED_DISPATCH' | 'RESCUE_EN_ROUTE' | 'RESOLVED' | 'FALSE_ALARM';
+          resolutionNotes?: string;
+        };
+        const updated = await prisma.sosIncident.update({
+          where: { id: String(req.params.incidentId) },
+          data: {
+            status,
+            resolutionNotes: resolutionNotes ?? undefined,
+            ...(status === 'RESOLVED' || status === 'FALSE_ALARM'
+              ? { resolvedAt: new Date() }
+              : {}),
+          },
+        });
+        res.json(updated);
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  app.get(
+    '/v1/admin/hotels',
+    requireAuth,
+    requireRoles('PLATFORM_ADMIN', 'DISPATCHER', 'HOTEL_CONCIERGE'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const hotels = await prisma.hotel.findMany({
+          where:
+            req.auth!.role === 'HOTEL_CONCIERGE' && req.auth!.hotelId
+              ? { id: req.auth!.hotelId }
+              : undefined,
+          select: {
+            id: true,
+            code: true,
+            name: true,
+            corridor: true,
+            billingCurrency: true,
+            commissionRateBps: true,
+            allowRoomFolioCharge: true,
+            maxRoomFolioRideCents: true,
+            qrAccessToken: true,
+            securityHotline: true,
+            isActive: true,
+          },
+          orderBy: { name: 'asc' },
+        });
+        res.json({ hotels });
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  app.patch(
+    '/v1/admin/hotels/:hotelId',
+    requireAuth,
+    requireRoles('PLATFORM_ADMIN'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const {
+          commissionRateBps,
+          allowRoomFolioCharge,
+          maxRoomFolioRideCents,
+          isActive,
+        } = req.body as {
+          commissionRateBps?: number;
+          allowRoomFolioCharge?: boolean;
+          maxRoomFolioRideCents?: number;
+          isActive?: boolean;
+        };
+        const updated = await prisma.hotel.update({
+          where: { id: String(req.params.hotelId) },
+          data: {
+            ...(typeof commissionRateBps === 'number' ? { commissionRateBps } : {}),
+            ...(typeof allowRoomFolioCharge === 'boolean'
+              ? { allowRoomFolioCharge }
+              : {}),
+            ...(typeof maxRoomFolioRideCents === 'number'
+              ? { maxRoomFolioRideCents }
+              : {}),
+            ...(typeof isActive === 'boolean' ? { isActive } : {}),
+          },
+        });
+        res.json(updated);
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  app.get(
+    '/v1/admin/transactions',
+    requireAuth,
+    requireRoles('PLATFORM_ADMIN', 'DISPATCHER'),
+    async (_req: AuthenticatedRequest, res: Response) => {
+      try {
+        const transactions = await prisma.transaction.findMany({
+          include: {
+            ride: { select: { bookingRef: true } },
+            user: { select: { fullName: true, email: true } },
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 50,
+        });
+        res.json({ transactions });
       } catch (err) {
         res.status(400).json({ error: (err as Error).message });
       }

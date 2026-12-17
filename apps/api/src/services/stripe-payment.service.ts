@@ -15,13 +15,65 @@ export class PaymentError extends Error {
 
 export class StripePaymentService {
   private readonly stripe: Stripe;
+  private readonly stripeSecretKey: string;
 
   constructor(
     private readonly prisma: PrismaClient,
     stripeSecretKey: string,
     private readonly webhookSecret: string
   ) {
+    this.stripeSecretKey = stripeSecretKey;
     this.stripe = new Stripe(stripeSecretKey);
+  }
+
+  isConfigured(): boolean {
+    return Boolean(
+      this.stripeSecretKey &&
+        !this.stripeSecretKey.includes('placeholder') &&
+        !this.stripeSecretKey.includes('replace_me')
+    );
+  }
+
+  /**
+   * Verifies directly with Stripe that a PaymentIntent has succeeded for at least minAmountCents.
+   */
+  async verifyPaymentIntentSucceeded(
+    paymentIntentId: string,
+    minAmountCents: number
+  ): Promise<{ verified: boolean; amountReceived: number; currency: SupportedCurrency }> {
+    if (!this.isConfigured()) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new PaymentError('Stripe payment verification is not configured.');
+      }
+      return {
+        verified: true,
+        amountReceived: minAmountCents,
+        currency: 'USD',
+      };
+    }
+
+    const pi = await this.stripe.paymentIntents.retrieve(paymentIntentId);
+    const currencyUpper = pi.currency.toUpperCase();
+    assertSupportedCurrency(currencyUpper);
+
+    if (pi.status !== 'succeeded' && pi.status !== 'requires_capture') {
+      throw new PaymentError(
+        `PaymentIntent ${paymentIntentId} has status "${pi.status}" and is not paid.`
+      );
+    }
+
+    const paidAmount = pi.amount_received > 0 ? pi.amount_received : pi.amount;
+    if (paidAmount < minAmountCents) {
+      throw new PaymentError(
+        `Paid amount (${paidAmount}) is less than required (${minAmountCents}).`
+      );
+    }
+
+    return {
+      verified: true,
+      amountReceived: paidAmount,
+      currency: currencyUpper,
+    };
   }
 
   /**
@@ -35,11 +87,13 @@ export class StripePaymentService {
     currency: SupportedCurrency;
     idempotencyKey: string;
     bookingRef: string;
+    paymentStage?: 'DEPOSIT' | 'REMAINDER' | 'FULL';
   }): Promise<{
     paymentIntentId: string;
     clientSecret: string | null;
     currency: SupportedCurrency;
     amountCents: number;
+    isDevSimulated?: boolean;
   }> {
     assertSupportedCurrency(params.currency);
 
@@ -47,6 +101,38 @@ export class StripePaymentService {
       throw new PaymentError(
         'Payment amount must be at least 100 minor units ($1.00 / €1.00).'
       );
+    }
+
+    if (!this.isConfigured()) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new PaymentError('Stripe secret key is not configured.');
+      }
+      const devPiId = `pi_dev_${params.rideId.slice(0, 8)}_${params.amountCents}`;
+      await this.prisma.transaction.upsert({
+        where: { idempotencyKey: params.idempotencyKey },
+        update: {
+          externalProviderRef: devPiId,
+          status: 'AUTHORIZED',
+        },
+        create: {
+          rideId: params.rideId,
+          userId: params.userId,
+          type: 'RIDE_CHARGE',
+          paymentMethod: 'STRIPE_CARD',
+          currency: params.currency,
+          amountCents: params.amountCents,
+          externalProviderRef: devPiId,
+          idempotencyKey: params.idempotencyKey,
+          status: 'AUTHORIZED',
+        },
+      });
+      return {
+        paymentIntentId: devPiId,
+        clientSecret: null,
+        currency: params.currency,
+        amountCents: params.amountCents,
+        isDevSimulated: true,
+      };
     }
 
     const intent = await this.stripe.paymentIntents.create(
@@ -58,6 +144,7 @@ export class StripePaymentService {
           rideId: params.rideId,
           userId: params.userId,
           bookingRef: params.bookingRef,
+          paymentStage: params.paymentStage ?? 'FULL',
         },
         description: `Red Sea & Nile Transfer (${params.bookingRef})`,
       },
@@ -92,6 +179,66 @@ export class StripePaymentService {
   }
 
   /**
+   * Issues a Stripe refund (or dev simulated refund outside production) and logs a REFUND ledger row.
+   */
+  async refundPaymentIntent(params: {
+    paymentIntentId: string;
+    rideId: string;
+    userId: string;
+    amountCents: number;
+    currency: SupportedCurrency;
+    reason?: string;
+  }): Promise<{ refundId: string; amountCents: number; simulated: boolean }> {
+    assertSupportedCurrency(params.currency);
+    if (!Number.isInteger(params.amountCents) || params.amountCents <= 0) {
+      throw new PaymentError('Refund amount must be a positive integer.');
+    }
+
+    let refundId = `re_dev_${params.rideId.slice(0, 8)}_${params.amountCents}`;
+    let simulated = true;
+
+    if (this.isConfigured() && !params.paymentIntentId.startsWith('pi_dev_')) {
+      const refund = await this.stripe.refunds.create(
+        {
+          payment_intent: params.paymentIntentId,
+          amount: params.amountCents,
+          metadata: {
+            rideId: params.rideId,
+            reason: params.reason ?? 'booking_cancellation',
+          },
+        },
+        { idempotencyKey: `refund_${params.rideId}_${params.paymentIntentId}` }
+      );
+      refundId = refund.id;
+      simulated = false;
+    }
+
+    await this.prisma.transaction.upsert({
+      where: {
+        idempotencyKey: `refund_${params.rideId}_${params.paymentIntentId}`,
+      },
+      update: {
+        externalProviderRef: refundId,
+        amountCents: params.amountCents,
+        status: 'REFUNDED',
+      },
+      create: {
+        rideId: params.rideId,
+        userId: params.userId,
+        type: 'REFUND',
+        paymentMethod: 'STRIPE_CARD',
+        currency: params.currency,
+        amountCents: params.amountCents,
+        externalProviderRef: refundId,
+        idempotencyKey: `refund_${params.rideId}_${params.paymentIntentId}`,
+        status: 'REFUNDED',
+      },
+    });
+
+    return { refundId, amountCents: params.amountCents, simulated };
+  }
+
+  /**
    * Verifies Stripe webhook signature and idempotently reconciles payment state.
    */
   async handleWebhook(
@@ -123,6 +270,7 @@ export class StripePaymentService {
     if (event.type === 'payment_intent.succeeded') {
       const pi = event.data.object as Stripe.PaymentIntent;
       const rideId = pi.metadata?.rideId;
+      const paymentStage = pi.metadata?.paymentStage;
       const currencyUpper = pi.currency.toUpperCase();
       assertSupportedCurrency(currencyUpper);
 
@@ -132,10 +280,31 @@ export class StripePaymentService {
           data: { status: 'CAPTURED' },
         });
         if (rideId) {
-          await tx.ride.updateMany({
-            where: { id: rideId },
-            data: { paymentStatus: 'CAPTURED' },
-          });
+          if (paymentStage === 'DEPOSIT') {
+            await tx.ride.updateMany({
+              where: { id: rideId, status: 'PENDING_DEPOSIT' },
+              data: {
+                status: 'DEPOSIT_PAID',
+                paymentStatus: 'AUTHORIZED',
+                depositPaidAt: new Date(),
+                depositStripeIntentId: pi.id,
+              },
+            });
+          } else if (paymentStage === 'REMAINDER') {
+            await tx.ride.updateMany({
+              where: { id: rideId },
+              data: {
+                paymentStatus: 'CAPTURED',
+                remainderPaidAt: new Date(),
+                remainderStripeIntentId: pi.id,
+              },
+            });
+          } else {
+            await tx.ride.updateMany({
+              where: { id: rideId },
+              data: { paymentStatus: 'CAPTURED' },
+            });
+          }
         }
       });
 

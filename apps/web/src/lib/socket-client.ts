@@ -10,7 +10,10 @@ import type {
 } from '../types/booking';
 
 const SOCKET_URL =
-  process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
+  process.env.NEXT_PUBLIC_API_URL?.trim() ||
+  (typeof window !== 'undefined' && window.location.hostname === 'localhost'
+    ? 'http://localhost:4000'
+    : '');
 
 export interface RideSocketCallbacks {
   onBidReceived?: (bid: LiveBidCardData) => void;
@@ -33,6 +36,15 @@ export interface RideSocketCallbacks {
     senderRole: string;
     translatedText: string;
     sentAt: string;
+  }) => void;
+  onDriverLocation?: (payload: {
+    rideId: string;
+    driverId: string;
+    lat: number;
+    lng: number;
+    speedKmh: number | null;
+    headingDeg: number | null;
+    recordedAtIso: string;
   }) => void;
 }
 
@@ -73,6 +85,9 @@ export function connectRideSocket(
   }
   if (callbacks.onChatMessage) {
     socket.on('ride:chat_message', callbacks.onChatMessage);
+  }
+  if (callbacks.onDriverLocation) {
+    socket.on('driver:location_updated', callbacks.onDriverLocation);
   }
 
   return {

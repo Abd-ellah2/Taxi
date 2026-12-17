@@ -147,6 +147,8 @@ export interface BookingRecord {
   remainderAmountCents: number;
   refundAmountCents?: number | null;
   freeCancelDeadline: string;
+  depositPaidAt?: string | null;
+  remainderPaidAt?: string | null;
   paymentStatus: string;
   chatChannels?: Array<{ id: string; channelType: ChatChannelType; isActive: boolean }>;
   driver?: {

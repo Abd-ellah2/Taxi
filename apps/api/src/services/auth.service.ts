@@ -30,6 +30,18 @@ export interface AuthTokenClaims {
   currency: SupportedCurrency;
 }
 
+export interface AuthUserProfile {
+  id: string;
+  role: JwtRole;
+  fullName: string;
+  email: string | null;
+  whatsappPhone: string | null;
+  preferredCurrency: SupportedCurrency;
+  hotelId?: string;
+  roomNumber?: string;
+  driverId?: string;
+}
+
 export class AuthenticationError extends Error {
   constructor(message: string) {
     super(message);
@@ -190,7 +202,7 @@ export class AuthService {
     channel: 'EMAIL' | 'WHATSAPP';
     destination: string;
     code: string;
-  }): Promise<{ accessToken: string; userId: string }> {
+  }): Promise<{ accessToken: string; userId: string; user: AuthUserProfile }> {
     const normalizedDest = params.destination.trim().toLowerCase();
     const otpKey = `otp:code:${params.channel}:${normalizedDest}`;
     const storedHash = await this.redis.get(otpKey);
@@ -245,16 +257,61 @@ export class AuthService {
         },
       }));
 
+    const hotelId = user.hotelStaffProfile?.hotelId ?? user.boundHotelId ?? undefined;
+    const driverId = user.driverProfile?.id;
+    const currency = (user.preferredCurrency ?? 'USD') as SupportedCurrency;
+
     const accessToken = this.signToken({
       sub: user.id,
       role: user.role as JwtRole,
+      hotelId,
+      roomNumber: user.boundRoomNumber ?? undefined,
+      driverId,
+      currency,
+    });
+
+    return {
+      accessToken,
+      userId: user.id,
+      user: {
+        id: user.id,
+        role: user.role as JwtRole,
+        fullName: user.fullName ?? normalizedDest,
+        email: user.email ?? (params.channel === 'EMAIL' ? normalizedDest : null),
+        whatsappPhone:
+          user.whatsappPhone ?? (params.channel === 'WHATSAPP' ? normalizedDest : null),
+        preferredCurrency: currency,
+        hotelId,
+        roomNumber: user.boundRoomNumber ?? undefined,
+        driverId,
+      },
+    };
+  }
+
+  async getUserProfile(claims: AuthTokenClaims): Promise<AuthUserProfile> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: claims.sub },
+      include: {
+        driverProfile: { select: { id: true } },
+        hotelStaffProfile: { select: { hotelId: true } },
+      },
+    });
+
+    if (!user) {
+      throw new AuthenticationError('User account not found.');
+    }
+
+    return {
+      id: user.id,
+      role: user.role as JwtRole,
+      fullName: user.fullName,
+      email: user.email,
+      whatsappPhone: user.whatsappPhone,
+      preferredCurrency: user.preferredCurrency as SupportedCurrency,
       hotelId: user.hotelStaffProfile?.hotelId ?? user.boundHotelId ?? undefined,
       roomNumber: user.boundRoomNumber ?? undefined,
       driverId: user.driverProfile?.id,
-      currency: user.preferredCurrency as SupportedCurrency,
-    });
-
-    return { accessToken, userId: user.id };
+    };
   }
 
   signToken(claims: AuthTokenClaims): string {

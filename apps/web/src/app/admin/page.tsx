@@ -1,7 +1,14 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import Link from 'next/link';
 import { apiClient } from '../../lib/api-client';
+import {
+  clearAuthSession,
+  getStoredAuthToken,
+  getStoredAuthUser,
+  saveAuthSession,
+} from '../../lib/auth-storage';
 import { useTranslation } from '../../lib/i18n';
 import type {
   AdminOverviewStats,
@@ -11,13 +18,22 @@ import type {
 } from '../../types/booking';
 import { formatMoney } from '../../types/booking';
 
-type AdminTab = 'overview' | 'bookings' | 'chats' | 'moderation' | 'drivers';
+type AdminTab =
+  | 'overview'
+  | 'bookings'
+  | 'chats'
+  | 'moderation'
+  | 'drivers'
+  | 'sos'
+  | 'hotels'
+  | 'ledger';
 
 export default function AdminPortalPage() {
   const { t, isRtl } = useTranslation();
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [adminToken, setAdminToken] = useState<string>('');
-  const [emailInput, setEmailInput] = useState<string>('concierge@oberoi.example.com');
+  const [roleBlocked, setRoleBlocked] = useState<string | null>(null);
+  const [emailInput, setEmailInput] = useState<string>('admin@redseamobility.example.com');
   const [otpInput, setOtpInput] = useState<string>('');
   const [otpSent, setOtpSent] = useState<boolean>(false);
   const [devCode, setDevCode] = useState<string>('');
@@ -26,6 +42,9 @@ export default function AdminPortalPage() {
   const [channels, setChannels] = useState<ChatChannel[]>([]);
   const [flaggedMessages, setFlaggedMessages] = useState<any[]>([]);
   const [drivers, setDrivers] = useState<any[]>([]);
+  const [sosIncidents, setSosIncidents] = useState<any[]>([]);
+  const [hotels, setHotels] = useState<any[]>([]);
+  const [transactions, setTransactions] = useState<any[]>([]);
   const [selectedChannel, setSelectedChannel] = useState<ChatChannel | null>(null);
   const [channelMessages, setChannelMessages] = useState<ChatMessage[]>([]);
   const [adminReplyText, setAdminReplyText] = useState<string>('');
@@ -35,22 +54,45 @@ export default function AdminPortalPage() {
   const [message, setMessage] = useState<string>('');
 
   useEffect(() => {
-    const saved = localStorage.getItem('redsea_admin_token');
-    if (saved) {
-      setAdminToken(saved);
-      loadAdminData(saved);
-    }
+    const syncAdminAuth = () => {
+      const saved = getStoredAuthToken();
+      const user = getStoredAuthUser();
+      const allowed =
+        user &&
+        ['PLATFORM_ADMIN', 'DISPATCHER', 'HOTEL_CONCIERGE'].includes(user.role);
+
+      if (saved && allowed) {
+        setRoleBlocked(null);
+        setAdminToken(saved);
+        loadAdminData(saved);
+      } else if (saved && user && !allowed) {
+        setAdminToken('');
+        setRoleBlocked(
+          `Signed in as ${user.role}. Admin or Concierge authorization is required.`
+        );
+      } else {
+        setRoleBlocked(null);
+        setAdminToken('');
+      }
+    };
+
+    syncAdminAuth();
+    window.addEventListener('safaar:auth_changed', syncAdminAuth);
+    return () => window.removeEventListener('safaar:auth_changed', syncAdminAuth);
   }, []);
 
   const loadAdminData = async (token: string) => {
     setLoading(true);
     try {
-      const [ov, bk, ch, fl, dr] = await Promise.allSettled([
+      const [ov, bk, ch, fl, dr, sos, htl, tx] = await Promise.allSettled([
         apiClient.getAdminOverview(token),
         apiClient.getAdminBookings(token),
         apiClient.getAdminChats(token),
         apiClient.getAdminFlaggedMessages(token),
         apiClient.getAdminDrivers(token),
+        apiClient.getAdminSosIncidents(token),
+        apiClient.getAdminHotels(token),
+        apiClient.getAdminTransactions(token),
       ]);
 
       if (ov.status === 'fulfilled') setStats(ov.value);
@@ -58,6 +100,9 @@ export default function AdminPortalPage() {
       if (ch.status === 'fulfilled') setChannels(ch.value.channels);
       if (fl.status === 'fulfilled') setFlaggedMessages(fl.value.flagged);
       if (dr.status === 'fulfilled') setDrivers(dr.value.drivers);
+      if (sos.status === 'fulfilled') setSosIncidents(sos.value.incidents);
+      if (htl.status === 'fulfilled') setHotels(htl.value.hotels);
+      if (tx.status === 'fulfilled') setTransactions(tx.value.transactions);
     } catch (err) {
       setMessage((err as Error).message);
     } finally {
@@ -84,8 +129,21 @@ export default function AdminPortalPage() {
       setLoading(true);
       const code = otpInput || devCode;
       const res = await apiClient.verifyOtp({ channel: 'EMAIL', destination: emailInput, code });
+      apiClient.setToken(res.accessToken);
+      const savedUser = saveAuthSession(res.accessToken, {
+        ...res.user,
+        userId: res.userId,
+        email: res.user?.email ?? emailInput,
+      });
+      if (!['PLATFORM_ADMIN', 'DISPATCHER', 'HOTEL_CONCIERGE'].includes(savedUser.role)) {
+        setRoleBlocked(
+          `Account ${emailInput} has role ${savedUser.role}. Admin or Concierge role is required.`
+        );
+        setAdminToken('');
+        return;
+      }
+      setRoleBlocked(null);
       setAdminToken(res.accessToken);
-      localStorage.setItem('redsea_admin_token', res.accessToken);
       setMessage('Authenticated as Administrator.');
       loadAdminData(res.accessToken);
     } catch (err) {
@@ -142,6 +200,41 @@ export default function AdminPortalPage() {
     }
   };
 
+  const handleVerifyDriver = async (driverId: string, status: string) => {
+    try {
+      await apiClient.verifyAdminDriver(driverId, adminToken, status);
+      setMessage(`Driver status updated to ${status}.`);
+      loadAdminData(adminToken);
+    } catch (err) {
+      setMessage((err as Error).message);
+    }
+  };
+
+  const handleUpdateSosStatus = async (
+    incidentId: string,
+    status: 'ACKNOWLEDGED_DISPATCH' | 'RESCUE_EN_ROUTE' | 'RESOLVED'
+  ) => {
+    try {
+      await apiClient.updateAdminSosStatus(incidentId, adminToken, status);
+      setMessage(`SOS incident updated to ${status}.`);
+      loadAdminData(adminToken);
+    } catch (err) {
+      setMessage((err as Error).message);
+    }
+  };
+
+  const handleToggleHotelFolio = async (hotel: any) => {
+    try {
+      await apiClient.updateAdminHotel(hotel.id, adminToken, {
+        allowRoomFolioCharge: !hotel.allowRoomFolioCharge,
+      });
+      setMessage(`Updated Room Folio setting for ${hotel.name}.`);
+      loadAdminData(adminToken);
+    } catch (err) {
+      setMessage((err as Error).message);
+    }
+  };
+
   // If not logged in as Admin, show calm OTP login
   if (!adminToken) {
     return (
@@ -158,6 +251,18 @@ export default function AdminPortalPage() {
         </div>
 
         <div className="rounded-3xl border border-[#E6E2D8] bg-white p-5 shadow-sm space-y-3">
+          {roleBlocked && (
+            <div className="rounded-2xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 space-y-2">
+              <p className="font-semibold">{roleBlocked}</p>
+              <Link
+                href="/login"
+                className="inline-block rounded-xl bg-[#0F2936] px-3 py-1.5 text-[11px] font-bold text-white"
+              >
+                Switch Account
+              </Link>
+            </div>
+          )}
+
           <h2 className="text-xs font-bold uppercase tracking-wider text-[#6E7D86]">
             Staff &amp; Operations Sign-In
           </h2>
@@ -235,7 +340,8 @@ export default function AdminPortalPage() {
         <button
           type="button"
           onClick={() => {
-            localStorage.removeItem('redsea_admin_token');
+            apiClient.setToken(null);
+            clearAuthSession();
             setAdminToken('');
           }}
           className="rounded-full bg-white/10 px-3 py-1 text-[11px] font-medium text-slate-300 hover:bg-white/20"
@@ -300,6 +406,39 @@ export default function AdminPortalPage() {
           }`}
         >
           Drivers ({drivers.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('sos')}
+          className={`flex-1 rounded-xl py-2 px-2.5 font-bold transition whitespace-nowrap ${
+            activeTab === 'sos'
+              ? 'bg-[#DC2626] text-white shadow-sm'
+              : 'text-[#DC2626] bg-[#FEF2F2] hover:bg-[#FEE2E2]'
+          }`}
+        >
+          SOS ({sosIncidents.filter((s) => s.status !== 'RESOLVED' && s.status !== 'FALSE_ALARM').length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('hotels')}
+          className={`flex-1 rounded-xl py-2 px-2.5 font-bold transition whitespace-nowrap ${
+            activeTab === 'hotels'
+              ? 'bg-[#0F2936] text-white shadow-sm'
+              : 'text-[#5A6B75] hover:bg-[#F3F1EB]'
+          }`}
+        >
+          Hotels ({hotels.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('ledger')}
+          className={`flex-1 rounded-xl py-2 px-2.5 font-bold transition whitespace-nowrap ${
+            activeTab === 'ledger'
+              ? 'bg-[#0F2936] text-white shadow-sm'
+              : 'text-[#5A6B75] hover:bg-[#F3F1EB]'
+          }`}
+        >
+          Ledger ({transactions.length})
         </button>
       </div>
 
@@ -624,8 +763,157 @@ export default function AdminPortalPage() {
                   🚗 {d.vehicles[0].color} {d.vehicles[0].make} {d.vehicles[0].model} (Plate: {d.vehicles[0].plateNumber})
                 </div>
               )}
+              <div className="flex gap-2 pt-1">
+                {d.verificationStatus !== 'TOURISM_POLICE_CLEARED' && (
+                  <button
+                    type="button"
+                    onClick={() => handleVerifyDriver(d.id, 'TOURISM_POLICE_CLEARED')}
+                    className="flex-1 rounded-xl bg-[#146C53] py-1.5 text-[11px] font-bold text-white"
+                  >
+                    ✓ Approve Police Clearance
+                  </button>
+                )}
+                {d.verificationStatus !== 'SUSPENDED' && (
+                  <button
+                    type="button"
+                    onClick={() => handleVerifyDriver(d.id, 'SUSPENDED')}
+                    className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-[11px] font-bold text-rose-700"
+                  >
+                    Suspend
+                  </button>
+                )}
+              </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {/* TAB 6: SOS RESCUE DISPATCH */}
+      {activeTab === 'sos' && (
+        <div className="space-y-3">
+          {sosIncidents.length === 0 ? (
+            <div className="rounded-3xl border border-[#E6E2D8] bg-white p-6 text-center text-xs text-slate-500">
+              ✓ No SOS rescue incidents logged.
+            </div>
+          ) : (
+            sosIncidents.map((inc) => (
+              <div
+                key={inc.id}
+                className="rounded-3xl border border-[#FCA5A5] bg-[#FEF2F2] p-4 shadow-sm space-y-2"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="rounded-full bg-[#DC2626] px-2.5 py-0.5 text-[10px] font-bold text-white">
+                    {inc.booking_ref} · {inc.status}
+                  </span>
+                  <span className="text-[10px] text-slate-600">
+                    {new Date(inc.triggered_at).toLocaleString()}
+                  </span>
+                </div>
+                <p className="text-xs font-semibold text-[#13222B]">
+                  GPS: {Number(inc.lat).toFixed(4)}, {Number(inc.lng).toFixed(4)} ·{' '}
+                  {inc.nearby_rescue_drivers} standby rescue drivers
+                </p>
+                {inc.hotel_name && (
+                  <p className="text-[11px] text-[#5A6B75]">
+                    Partner Hotel: {inc.hotel_name} ({inc.security_hotline})
+                  </p>
+                )}
+                {inc.status !== 'RESOLVED' && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => handleUpdateSosStatus(inc.id, 'ACKNOWLEDGED_DISPATCH')}
+                      className="rounded-xl bg-white px-2.5 py-1.5 text-[11px] font-bold text-[#0F2936] border border-[#E6E2D8]"
+                    >
+                      Acknowledge
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleUpdateSosStatus(inc.id, 'RESCUE_EN_ROUTE')}
+                      className="rounded-xl bg-[#0F2936] px-2.5 py-1.5 text-[11px] font-bold text-white"
+                    >
+                      Rescue En Route
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleUpdateSosStatus(inc.id, 'RESOLVED')}
+                      className="rounded-xl bg-[#146C53] px-2.5 py-1.5 text-[11px] font-bold text-white"
+                    >
+                      Mark Resolved
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {/* TAB 7: HOTELS & B2B COMMISSIONS */}
+      {activeTab === 'hotels' && (
+        <div className="space-y-3">
+          {hotels.map((h) => (
+            <div
+              key={h.id}
+              className="rounded-3xl border border-[#E6E2D8] bg-white p-4 shadow-sm space-y-2"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-[#13222B]">
+                  {h.name} ({h.code})
+                </span>
+                <span className="rounded-full bg-[#EDF7F3] px-2 py-0.5 text-[10px] font-bold text-[#146C53]">
+                  {h.corridor} · {h.billingCurrency}
+                </span>
+              </div>
+              <p className="text-[11px] text-[#5A6B75]">
+                QR Token: <strong>{h.qrAccessToken}</strong> · Commission:{' '}
+                {(h.commissionRateBps / 100).toFixed(2)}% · Security: {h.securityHotline}
+              </p>
+              <div className="flex items-center justify-between pt-1">
+                <span className="text-[11px] font-medium text-[#0F2936]">
+                  Room Folio Charging: {h.allowRoomFolioCharge ? 'Enabled' : 'Disabled'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleToggleHotelFolio(h)}
+                  className="rounded-xl border border-[#E6E2D8] bg-[#FAF9F6] px-3 py-1 text-[11px] font-bold text-[#0F2936]"
+                >
+                  Toggle Room Folio
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* TAB 8: FINANCIAL LEDGER */}
+      {activeTab === 'ledger' && (
+        <div className="space-y-2.5">
+          {transactions.length === 0 ? (
+            <div className="rounded-3xl border border-[#E6E2D8] bg-white p-6 text-center text-xs text-slate-500">
+              No financial transactions recorded yet.
+            </div>
+          ) : (
+            transactions.map((tx) => (
+              <div
+                key={tx.id}
+                className="flex items-center justify-between rounded-2xl border border-[#E6E2D8] bg-white p-3.5 text-xs shadow-sm"
+              >
+                <div>
+                  <p className="font-bold text-[#13222B]">
+                    {tx.ride?.bookingRef ?? 'Platform'} · {tx.type}
+                  </p>
+                  <p className="text-[10px] text-[#5A6B75]">
+                    {tx.paymentMethod} · {tx.status} ·{' '}
+                    {new Date(tx.createdAt).toLocaleDateString()}
+                  </p>
+                </div>
+                <span className="font-bold text-[#0F2936]">
+                  {formatMoney(tx.amountCents, tx.currency)}
+                </span>
+              </div>
+            ))
+          )}
         </div>
       )}
     </main>
