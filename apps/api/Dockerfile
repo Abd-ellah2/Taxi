@@ -27,6 +27,6 @@ USER apiuser
 
 EXPOSE 4000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
-  CMD wget -qO- http://localhost:4000/health || exit 1
+  CMD wget -qO- http://127.0.0.1:${PORT:-4000}/health || exit 1
 
-CMD ["node", "apps/api/dist/server.js"]
+CMD ["sh", "-c", "npx prisma migrate deploy && if [ \"$SEED_ON_BOOT\" = \"true\" ]; then npx tsx prisma/seed.ts; fi && node apps/api/dist/server.js"]
